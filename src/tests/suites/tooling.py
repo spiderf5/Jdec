@@ -1707,3 +1707,283 @@ def test_beta_doctor_and_cli_surface() -> None:
           rc_tc == 2 and "missing javac test" in buf.getvalue(),
           f"rc={rc_tc} out={buf.getvalue()}")
 
+
+def test_jnic_static_unpacking_and_trampoline_triage() -> None:
+    """Cleanroom synthetic JNIC container unpacking, $-escaping, and trampoline linking."""
+    print("jnic: static LZMA2 container unpack, JNI $-escape, $jnicLoader triage, and obf signals")
+    import lzma
+    from jdec import native_scan as NS
+    from jdec import obf as OB
+    from jdec import probe as PR
+
+    # 1. JNI specification escaping handles '$' (_00024) on both class and method names
+    m_loader = NS._jni_mangle("pkg/Outer$Inner", "$jnicLoader")
+    check("JNI $-escape handles inner class and $jnicLoader",
+          m_loader == "Java_pkg_Outer_00024Inner__00024jnicLoader", m_loader)
+    m_over = NS._jni_mangle("pkg/Demo$Sub", "run$1", "(Ljava/lang/String;)V")
+    check("JNI overloaded $-escape preserves parameter suffix",
+          m_over == "Java_pkg_Demo_00024Sub_run_000241__Ljava_lang_String_2", m_over)
+
+    # 2. Decompression cap rejects oversized raw LZMA2 bombs
+    bomb = lzma.compress(
+        b"\x00" * 4096,
+        format=lzma.FORMAT_RAW,
+        filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 16}],
+    )
+    check("raw LZMA2 unpack enforces max_bytes cap",
+          NS._decompress_raw_lzma2(bomb, 1 << 16, max_bytes=128) is None)
+
+    # 3. Build synthetic ELF + PE exporting Java_pkg_Demo__00024jnicLoader + JNI_OnLoad
+    def make_elf(sym: bytes) -> bytes:
+        ehdr = bytearray(64)
+        ehdr[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 3, 0x3E, 1, 0, 0, 64, 0, 64, 0, 0, 64, 3, 0)
+        sh0 = bytearray(64)
+        dynstr = b"\x00" + sym + b"\x00JNI_OnLoad\x00"
+        sh1 = bytearray(64)
+        struct.pack_into("<IIQQQQIIQQ", sh1, 0, 0, 11, 2, 0, 256, 72, 2, 1, 8, 24)
+        sh2 = bytearray(64)
+        struct.pack_into("<IIQQQQIIQQ", sh2, 0, 0, 3, 2, 0, 328, len(dynstr), 0, 0, 1, 0)
+        sym0 = bytearray(24)
+        sym1 = bytearray(24)
+        struct.pack_into("<IBBHQQ", sym1, 0, 1, 0x12, 0, 1, 0x1000, 16)
+        sym2 = bytearray(24)
+        struct.pack_into("<IBBHQQ", sym2, 0, len(sym) + 2, 0x12, 0, 1, 0x1020, 16)
+        return bytes(ehdr + sh0 + sh1 + sh2 + sym0 + sym1 + sym2 + dynstr)
+
+    def make_pe(sym: bytes) -> bytes:
+        pe = bytearray(0x400)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\x00\x00"
+        coff = 0x84
+        struct.pack_into("<HH", pe, coff + 2, 1, 0)
+        struct.pack_into("<H", pe, coff + 16, 0xF0)
+        opt = coff + 20
+        struct.pack_into("<H", pe, opt, 0x20B)
+        struct.pack_into("<II", pe, opt + 112, 0x2000, 0x100)
+        sec = opt + 0xF0
+        pe[sec:sec + 6] = b".edata"
+        struct.pack_into("<IIII", pe, sec + 8, 0x200, 0x2000, 0x200, 0x200)
+        exp = 0x200
+        struct.pack_into("<IIII", pe, exp + 20, 2, 2, 0x2028, 0x2030)
+        struct.pack_into("<II", pe, 0x230, 0x2038, 0x2038 + len(sym) + 1)
+        names_blob = sym + b"\x00JNI_OnLoad\x00"
+        pe[0x238:0x238 + len(names_blob)] = names_blob
+        return bytes(pe)
+
+    def build_class(
+        this_name: str,
+        super_name: str,
+        fields_spec: list[tuple[int, str, str]],
+        methods_spec: list[tuple[int, str, str, bytes | None]],
+    ) -> bytes:
+        cp: list[bytes] = []
+
+        def add_utf8(s: str) -> int:
+            b = s.encode("utf-8")
+            cp.append(b"\x01" + struct.pack(">H", len(b)) + b)
+            return len(cp)
+
+        def add_class(name: str) -> int:
+            u = add_utf8(name)
+            cp.append(b"\x07" + struct.pack(">H", u))
+            return len(cp)
+
+        def add_string(s: str) -> int:
+            u = add_utf8(s)
+            cp.append(b"\x08" + struct.pack(">H", u))
+            return len(cp)
+
+        def add_int(v: int) -> int:
+            cp.append(b"\x03" + struct.pack(">i", v))
+            return len(cp)
+
+        def add_long(v: int) -> int:
+            cp.append(b"\x05" + struct.pack(">q", v))
+            cp.append(b"")  # double-slot placeholder
+            return len(cp) - 1
+
+        this_c = add_class(this_name)
+        super_c = add_class(super_name)
+        code_u8 = add_utf8("Code")
+
+        encoded_fields: list[tuple[int, int, int]] = []
+        for acc, fn, fd in fields_spec:
+            encoded_fields.append((acc, add_utf8(fn), add_utf8(fd)))
+
+        encoded_methods: list[tuple[int, int, int, bytes | None]] = []
+        for acc, mn, md, code_bytes in methods_spec:
+            encoded_methods.append((acc, add_utf8(mn), add_utf8(md), code_bytes))
+
+        # Patch sentinel placeholders in code builders when provided via callback
+        return _assemble_class_parts(
+            cp, this_c, super_c, code_u8, encoded_fields, encoded_methods,
+            add_string, add_int, add_long,
+        )
+
+    def _assemble_class_parts(
+        cp, this_c, super_c, code_u8, fields, methods, _add_str, _add_int, _add_long,
+    ) -> bytes:
+        out = bytearray(b"\xca\xfe\xba\xbe")
+        out += struct.pack(">HHH", 0, 52, len(cp) + 1)
+        for entry in cp:
+            out += entry
+        out += struct.pack(">HHHH", 0x0021, this_c, super_c, 0)
+        out += struct.pack(">H", len(fields))
+        for acc, fn_i, fd_i in fields:
+            out += struct.pack(">HHHH", acc, fn_i, fd_i, 0)
+        out += struct.pack(">H", len(methods))
+        for acc, mn_i, md_i, code_bytes in methods:
+            if code_bytes is None:
+                out += struct.pack(">HHHH", acc, mn_i, md_i, 0)
+            else:
+                attr_payload = struct.pack(">HHI", 4, 8, len(code_bytes)) + code_bytes + struct.pack(">HH", 0, 0)
+                out += struct.pack(">HHHHHI", acc, mn_i, md_i, 1, code_u8, len(attr_payload)) + attr_payload
+        out += struct.pack(">H", 0)
+        return bytes(out)
+
+    sym_loader = b"Java_pkg_Demo__00024jnicLoader"
+    elf_blob = make_elf(sym_loader)
+    pe_blob = make_pe(sym_loader)
+    raw_container = elf_blob + pe_blob
+    packed_dat = lzma.compress(
+        raw_container,
+        format=lzma.FORMAT_RAW,
+        filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 16}],
+    )
+
+    # Assemble Loader class under a renamed package (NOT dev/jnic/)
+    cp_loader: list[bytes] = []
+
+    def l_utf8(s: str) -> int:
+        b = s.encode("utf-8")
+        cp_loader.append(b"\x01" + struct.pack(">H", len(b)) + b)
+        return len(cp_loader)
+
+    def l_class(n: str) -> int:
+        u = l_utf8(n)
+        cp_loader.append(b"\x07" + struct.pack(">H", u))
+        return len(cp_loader)
+
+    def l_str(s: str) -> int:
+        u = l_utf8(s)
+        cp_loader.append(b"\x08" + struct.pack(">H", u))
+        return len(cp_loader)
+
+    def l_int(v: int) -> int:
+        cp_loader.append(b"\x03" + struct.pack(">i", v))
+        return len(cp_loader)
+
+    def l_long(v: int) -> int:
+        cp_loader.append(b"\x05" + struct.pack(">q", v))
+        cp_loader.append(b"")
+        return len(cp_loader) - 1
+
+    this_l = l_class("obf/custom/Loader")
+    super_l = l_class("java/io/InputStream")
+    code_l = l_utf8("Code")
+    dat_s_idx = l_str("/obf/custom/lib/bundle.dat")
+    dict_i_idx = l_int(1 << 16)
+    elf_end_idx = l_long(len(elf_blob))
+    pe_end_idx = l_long(len(raw_container))
+    assert dat_s_idx < 256 and dict_i_idx < 256
+
+    init_code = bytes([0x12, dict_i_idx, 0x57, 0xB1])  # ldc dict_size; pop; return
+    clinit_code = bytes([
+        0x12, dat_s_idx, 0x57,                         # ldc "/.../bundle.dat"; pop
+        0x09, 0x41,                                    # lconst_0; lstore_2
+        0x14, (elf_end_idx >> 8) & 0xFF, elf_end_idx & 0xFF,  # ldc2_w elf_end
+        0x37, 0x04,                                    # lstore 4
+        0xA7, 0x00, 0x0C,                              # goto +12 (to return)
+        0x14, (elf_end_idx >> 8) & 0xFF, elf_end_idx & 0xFF,  # ldc2_w elf_end
+        0x41,                                          # lstore_2
+        0x14, (pe_end_idx >> 8) & 0xFF, pe_end_idx & 0xFF,    # ldc2_w pe_end
+        0x37, 0x04,                                    # lstore 4
+        0xB1,                                          # return
+    ])
+    loader_fields = [
+        (0x0009, l_utf8("z"), l_utf8("Ljava/nio/ByteBuffer;")),
+        (0x0012, l_utf8("decoder"), l_utf8("Ljava/io/InputStream;")),
+    ]
+    loader_methods = [
+        (0x0001, l_utf8("<init>"), l_utf8("(Ljava/io/InputStream;)V"), init_code),
+        (0x0008, l_utf8("<clinit>"), l_utf8("()V"), clinit_code),
+    ]
+    loader_cls = _assemble_class_parts(
+        cp_loader, this_l, super_l, code_l, loader_fields, loader_methods,
+        l_str, l_int, l_long,
+    )
+
+    demo_cls = build_class(
+        "pkg/Demo",
+        "java/lang/Object",
+        [],
+        [
+            (0x1109, "$jnicLoader", "()V", None),
+            (0x110A, "$jnicClinit", "()V", None),
+            (0x0109, "compute", "(I)I", None),
+            (0x100A, "$jnic$dynamic$0", "()Ljava/lang/Object;", bytes([0x01, 0xB0])),
+        ],
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        jar = tmp / "jnic_sample.jar"
+        with zipfile.ZipFile(jar, "w") as zf:
+            zf.writestr("obf/custom/Loader.class", loader_cls)
+            zf.writestr("pkg/Demo.class", demo_cls)
+            zf.writestr("obf/custom/lib/bundle.dat", packed_dat)
+
+        out_dir = tmp / "tri"
+        tri = NS.triage(jar, out_dir)
+        fmts = {lib.format for lib in tri.libs}
+        check("static LZMA2 unpack carved both ELF and PE containers",
+              len(tri.libs) == 2 and fmts == {"ELF", "PE"},
+              f"libs={[(l.name, l.format) for l in tri.libs]}")
+        check("triage matched mangled $jnicLoader static JNI export",
+              "Java_pkg_Demo__00024jnicLoader" in tri.matched_static(),
+              str(tri.matched_static()))
+
+        loaders = tri.jnic_loader_bindings()
+        check("jnic_loader_bindings links $jnicLoader to dynamic targets",
+              len(loaders) == 1
+              and loaders[0]["class"] == "pkg/Demo"
+              and loaders[0]["loader_symbol"] == "Java_pkg_Demo__00024jnicLoader"
+              and loaders[0]["has_jnic_clinit"] is True
+              and "compute(I)I" in loaders[0]["dynamic_targets"]
+              and "$jnicClinit()V" in loaders[0]["dynamic_targets"],
+              str(loaders))
+
+        rep_md = out_dir / "triage.md"
+        NS.write_report(tri, jar.name, rep_md)
+        rep_txt = rep_md.read_text(encoding="utf-8")
+        check("write_report documents JNIC dynamic loader trampolines",
+              "## JNIC dynamic loader trampolines ($jnicLoader)" in rep_txt
+              and "Java_pkg_Demo__00024jnicLoader" in rep_txt
+              and "compute(I)I" in rep_txt,
+              rep_txt[:600])
+
+        ghidra_py = out_dir / "ghidra_annotate.py"
+        ghidra_txt = ghidra_py.read_text(encoding="utf-8")
+        check("ghidra_annotate emits JNIC_TRAMPOLINES for $jnicLoader",
+              "JNIC_TRAMPOLINES" in ghidra_txt
+              and '"Java_pkg_Demo__00024jnicLoader":' in ghidra_txt
+              and "JNIC RegisterNatives Trampoline" in ghidra_txt,
+              ghidra_txt[:600])
+
+        # 4. Obfuscation + probe attribution work even when dev/jnic/ is renamed
+        obf_rep, per_cls = OB.scan_obfuscation(jar)
+        check("obf.scan_obfuscation detects JNIC structure without distorting ZKM vendor",
+              obf_rep.vendor is None
+              and "jnic-loader-container" in per_cls.get("obf/custom/Loader", [])
+              and "jnic-native-stubs" in per_cls.get("pkg/Demo", [])
+              and "jnic-dynamic-helpers" in per_cls.get("pkg/Demo", []),
+              f"vendor={obf_rep.vendor} per={per_cls}")
+
+        prof = PR.profile_jar(jar)
+        check("probe attributes JNIC via structural and stub signals even without dev/jnic package",
+              prof.obfuscator == "JNIC"
+              and "jnic-loader-container" in prof.structural
+              and "jnic-native-stubs" in prof.structural,
+              f"obf={prof.obfuscator} struct={prof.structural} sigs={prof.signatures}")

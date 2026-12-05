@@ -98,6 +98,9 @@ _LABELS = {
     "fake-sourcefile": "SourceFile attribute does not match the class",
     "line-number-reset": "line numbers reset or missing",
     "overload-collision": "heavy method name reuse across descriptors",
+    "jnic-native-stubs": "JNIC native method rewriting ($jnicLoader / $jnicClinit stubs)",
+    "jnic-dynamic-helpers": "JNIC lowered dynamic constant helpers ($jnic$dynamic$*)",
+    "jnic-loader-container": "JNIC packed native loader class (InputStream + ByteBuffer container)",
 }
 
 # signals that say "obfuscated" but not "by whom"
@@ -291,6 +294,8 @@ def inspect_class(cf, codes: list | None = None) -> dict[str, int]:
     """
     hits: dict[str, int] = {}
     names: dict[str, int] = {}
+    has_init_is = False
+    has_clinit = False
 
     for i, m in enumerate(cf.methods):
         try:
@@ -300,6 +305,16 @@ def inspect_class(cf, codes: list | None = None) -> dict[str, int]:
             continue
         if not name.startswith("<"):
             names[name] = names.get(name, 0) + 1
+        elif name == "<init>" and desc == "(Ljava/io/InputStream;)V":
+            has_init_is = True
+        elif name == "<clinit>" and desc == "()V":
+            has_clinit = True
+        if name == "$jnicLoader" and (m.access_flags & 0x0100) and (m.access_flags & 0x0008):
+            hits["jnic-native-stubs"] = hits.get("jnic-native-stubs", 0) + 1
+        elif name == "$jnicClinit" and desc == "()V" and (m.access_flags & 0x0008):
+            hits["jnic-native-stubs"] = hits.get("jnic-native-stubs", 0) + 1
+        if name.startswith("$jnic$dynamic$") and (m.access_flags & 0x0008):
+            hits["jnic-dynamic-helpers"] = hits.get("jnic-dynamic-helpers", 0) + 1
         if desc.startswith("([Ljava/lang/Object;)"):
             hits["param-object-array"] = hits.get("param-object-array", 0) + 1
         if desc.startswith("(J)") and ("reflect/Method" in desc or "reflect/Field" in desc):
@@ -307,6 +322,16 @@ def inspect_class(cf, codes: list | None = None) -> dict[str, int]:
         ci = codes[i] if codes is not None and i < len(codes) else None
         for k, v in inspect_method(cf, m, name, ci).items():
             hits[k] = hits.get(k, 0) + v
+
+    if cf.super_name == "java/io/InputStream" and has_init_is and has_clinit:
+        for f in cf.fields:
+            try:
+                fdesc = cf.utf8(f.descriptor_index)
+            except Exception:
+                continue
+            if fdesc == "Ljava/nio/ByteBuffer;" and (f.access_flags & 0x0008):
+                hits["jnic-loader-container"] = 1
+                break
 
     if any(c >= 4 for c in names.values()):
         hits["overload-collision"] = max(names.values())

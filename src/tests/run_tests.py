@@ -174,6 +174,7 @@ def main() -> int:
     H._run(tooling.test_rewrite_skips_comments_strings)
     H._run(tooling.test_bvm_extract_code_id_descriptor_gate)
     H._run(tooling.test_native_macho_and_jni_overload_matching)
+    H._run(tooling.test_jnic_static_unpacking_and_trampoline_triage)
     H._run(tooling.test_frida_and_tap_tools_end_to_end)
     H._run(tooling.test_beta_doctor_and_cli_surface)
     H._run(web.test_web_callgraph_error_semantics)

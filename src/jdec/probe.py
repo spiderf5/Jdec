@@ -387,6 +387,13 @@ def profile_jar(path: Path, sample: int = 400) -> JarProfile:
         elif vendor:
             prof.signatures.append(
                 f"also matches {vendor} structurally (confidence {conf:.2f})")
+        if prof.obfuscator is None and (
+            "jnic-native-stubs" in structural
+            or "jnic-loader-container" in structural
+            or "jnic-dynamic-helpers" in structural
+        ):
+            prof.obfuscator = "JNIC"
+            prof.signatures.append("JNIC structural bytecode markers")
 
     # The name-shape score is a median over class/member names. On a two-class
     # jar the medians are noise, yet the formula happily returns 100/100 and
