@@ -93,6 +93,7 @@ _API_RULES: dict[str, list[tuple[str, str]]] = {
 # strings that look like an encrypted payload rather than real text
 _BLOB_RE = re.compile(r"^[A-Za-z0-9+/=]{24,}$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
+_INTERNAL_NAME_RE = re.compile(r"^[0-9A-Za-z_$][\w$]*(?:/[A-Za-z_$][\w$]*){2,}$")
 
 # which part of the game a hook lands in - enough to say "this one is about
 # movement" or "this one is about rendering" without reading a line of code
@@ -216,7 +217,10 @@ def class_signals(cf, strings: list[str] | None = None) -> ClassSignals:
 
     if strings is None:
         strings = AN.constant_strings(cf)
-    blobs = sum(1 for s in strings if _BLOB_RE.match(s) or _HEX_RE.match(s))
+    blobs = sum(
+        1 for s in strings
+        if (_BLOB_RE.match(s) and not _INTERNAL_NAME_RE.match(s)) or _HEX_RE.match(s)
+    )
     if blobs >= 3:
         sig.signals.append("encrypted-strings")
         sig.blobs = blobs

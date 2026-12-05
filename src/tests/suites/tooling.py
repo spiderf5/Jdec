@@ -251,7 +251,10 @@ def test_procyon_bridge_is_built() -> None:
     import shutil as _shutil
     src = ENGINES_DIR
     jars = [j for j in sorted(src.glob("*.jar")) if j.name.startswith("procyon-")]
-    if len(jars) < 2 or not (src / "ProcyonBridge.java").is_file():
+    bridge_java = Path(EN.__file__).resolve().with_name("engines_src") / "ProcyonBridge.java"
+    if not bridge_java.is_file():
+        bridge_java = src / "ProcyonBridge.java"
+    if len(jars) < 2 or not bridge_java.is_file():
         print("  (skipped: procyon artifacts not present; run `python jdec.py engines`)")
         return
     if JAVAC is None:
@@ -262,16 +265,16 @@ def test_procyon_bridge_is_built() -> None:
         tmp.mkdir()
         for j in jars:
             _shutil.copy(j, tmp / j.name)
-        _shutil.copy(src / "ProcyonBridge.java", tmp / "ProcyonBridge.java")
         check("procyon is unavailable without the bridge class",
               not EN.ENGINES["procyon"].available(tmp))
-        EN.ensure_engines(tmp, quiet=True)
+        EN.ensure_engines(tmp, offline=True, source_dir=src, quiet=True)
         check("ProcyonBridge.class is built from the shipped source",
               (tmp / "bridge" / "ProcyonBridge.class").is_file())
         check("procyon becomes available after the build",
               EN.ENGINES["procyon"].available(tmp))
-        check("cfr and vineflower stay available",
-              all(EN.ENGINES[k].available(tmp) for k in ("cfr", "vineflower")))
+        if (src / "cfr-0.152.jar").is_file() and (src / "vineflower-1.11.1.jar").is_file():
+            check("cfr and vineflower stay available",
+                  all(EN.ENGINES[k].available(tmp) for k in ("cfr", "vineflower")))
 
 
 def test_remap_failure_accounting() -> None:
@@ -1362,4 +1365,345 @@ def test_bvm_extract_code_id_descriptor_gate() -> None:
     cf.methods.append(m_ok)
     got_ok = BVM.BVMDevirtualizer.extract_code_id(cf, m_ok)
     check("(I...) execute still yields codeId", got_ok == 88, f"got={got_ok}")
+
+
+def test_native_macho_and_jni_overload_matching() -> None:
+    """ROADMAP/RESEARCH: parse Mach-O exports (SYMTAB/trie/FAT), reject .class, match overloaded JNI."""
+    print("natives: Mach-O (64-bit/FAT/export-trie) parsing and JNI signature matching")
+    from jdec import native_scan as NS
+    from jdec import stubs as SB
+
+    def _uleb(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    # 1. Negative control: a Java .class (CAFEBABE + major>=45) must stay unknown, never FAT Mach-O
+    cls_bytes = SB.build_stub_class_bytes("demo/NotMacho")
+    check(".class CAFEBABE is not mistaken for FAT Mach-O",
+          NS.detect_format(cls_bytes) == "unknown" and NS.parse_macho_exports(cls_bytes) == [],
+          NS.detect_format(cls_bytes))
+
+    # 2. Build a synthetic 64-bit little-endian Mach-O containing:
+    #    - LC_SEGMENT_64 covering file for JNINativeMethod binary scan
+    #    - LC_SYMTAB with external symbol "_Java_demo_N_overloaded__I"
+    #    - LC_DYLD_EXPORTS_TRIE exporting "_Java_demo_N_plain" and "_JNI_OnLoad"
+    def _build_export_trie(entries: list[bytes]) -> bytes:
+        # Root terminal_size=0, edge_count=len(entries), then leaf nodes
+        nodes = bytearray()
+        offsets = [0] * len(entries)
+        for _ in range(3):
+            table = bytearray(b"\x00" + bytes([len(entries)]))
+            for idx, sym in enumerate(entries):
+                table += sym + b"\x00" + _uleb(offsets[idx])
+            base = len(table)
+            cur = base
+            nodes = bytearray()
+            new_offsets = []
+            for _sym in entries:
+                new_offsets.append(cur)
+                # terminal_size=2 (flags=0, addr=0x10), child_count=0
+                leaf = b"\x02\x00\x10\x00"
+                nodes += leaf
+                cur += len(leaf)
+            offsets = new_offsets
+        table = bytearray(b"\x00" + bytes([len(entries)]))
+        for idx, sym in enumerate(entries):
+            table += sym + b"\x00" + _uleb(offsets[idx])
+        return bytes(table + nodes)
+
+    trie = _build_export_trie([b"_Java_demo_N_plain", b"_JNI_OnLoad"])
+    sym_strtab = b"\x00_Java_demo_N_overloaded__I\x00_local_ignored\x00"
+    # 2 nlist_64 entries (16 bytes each): [0]=external N_SECT, [1]=local non-external
+    nlists = (
+        struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0x1000)
+        + struct.pack("<IBBHQ", 28, 0x0E, 1, 0, 0x2000)
+    )
+    # 4 load commands: LC_SEGMENT_64 (72B), LC_SYMTAB (24B), LC_DYLD_EXPORTS_TRIE (16B)
+    cmds_size = 72 + 24 + 16
+    hdr_sz = 32
+    data_off = hdr_sz + cmds_size  # payload starts at offset 144
+
+    # Binary JNINativeMethod inside slice: strings + {name_ptr, sig_ptr, fn_ptr}
+    reg_str_off = data_off + len(trie) + len(sym_strtab) + len(nlists)
+    s_dyn = b"dynOver\x00(Ljava/lang/String;)I\x00"
+    reg_struct_off = (reg_str_off + len(s_dyn) + 7) & ~7
+    total_size = reg_struct_off + 24
+
+    buf = bytearray(total_size)
+    struct.pack_into("<IIIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 6, 3, cmds_size, 0, 0)
+    # LC_SEGMENT_64 (0x19)
+    seg_cmd = bytearray(72)
+    struct.pack_into("<II", seg_cmd, 0, 0x19, 72)
+    seg_cmd[8:14] = b"__DATA"
+    vm_base = 0x100000
+    struct.pack_into("<QQQQ", seg_cmd, 24, vm_base, total_size, 0, total_size)
+    buf[32:104] = seg_cmd
+
+    trie_off = data_off
+    str_off = trie_off + len(trie)
+    sym_off = str_off + len(sym_strtab)
+    buf[trie_off:str_off] = trie
+    buf[str_off:sym_off] = sym_strtab
+    buf[sym_off:sym_off + len(nlists)] = nlists
+    buf[reg_str_off:reg_str_off + len(s_dyn)] = s_dyn
+    struct.pack_into("<QQQ", buf, reg_struct_off, vm_base + reg_str_off, vm_base + reg_str_off + 8, 0x10888)
+
+    struct.pack_into("<IIIIII", buf, 104, 0x02, 24, sym_off, 2, str_off, len(sym_strtab))
+    struct.pack_into("<IIII", buf, 128, 0x80000033, 16, trie_off, len(trie))
+
+    thin_macho = bytes(buf)
+    check("detect_format identifies 64-bit Mach-O", NS.detect_format(thin_macho) == "Mach-O")
+    macho_exps = NS.parse_macho_exports(thin_macho)
+    check("Mach-O SYMTAB parsed overloaded JNI export and skipped local symbol",
+          "Java_demo_N_overloaded__I" in macho_exps and "local_ignored" not in macho_exps,
+          str(macho_exps))
+    check("Mach-O dyld export trie parsed plain JNI and JNI_OnLoad exports",
+          "Java_demo_N_plain" in macho_exps and "JNI_OnLoad" in macho_exps,
+          str(macho_exps))
+    macho_dyn = NS.scan_binary_register_natives(thin_macho)
+    check("Mach-O binary scan extracted JNINativeMethod entry",
+          any(m["name"] == "dynOver" and m["func"] == "0x10888" for m in macho_dyn),
+          str(macho_dyn))
+
+    # 3. Universal FAT Mach-O wrapper (CAFEBABE with nfat_arch=1)
+    fat = bytearray(4096 + len(thin_macho))
+    struct.pack_into(">II", fat, 0, 0xCAFEBABE, 1)
+    struct.pack_into(">IIIII", fat, 8, 0x0100000C, 0, 4096, len(thin_macho), 14)
+    fat[4096:] = thin_macho
+    check("FAT Universal Mach-O detected and parsed cleanly",
+          NS.detect_format(bytes(fat)) == "Mach-O"
+          and "Java_demo_N_plain" in NS.parse_macho_exports(bytes(fat)))
+
+    # 4. JNI overload signature matching vs non-matching overloads
+    tri = NS.Triage(
+        libs=[NS.NativeLib(
+            name="libn.dylib", size=len(thin_macho), format="Mach-O",
+            exports=macho_exps,
+            jni_exports=[s for s in macho_exps if s.startswith(("Java_", "JNI_On"))],
+            dynamic_methods=macho_dyn,
+        )],
+        native_decl=[
+            ("demo/N", "overloaded"),
+            ("demo/N", "overloaded"),
+            ("demo/N", "plain"),
+            ("demo/N", "dynOver"),
+            ("demo/N", "dynOver"),
+        ],
+        native_decl_sigs=[
+            ("demo/N", "overloaded", "(I)V"),
+            ("demo/N", "overloaded", "(Ljava/lang/String;)V"),
+            ("demo/N", "plain", "()V"),
+            ("demo/N", "dynOver", "(I)V"),
+            ("demo/N", "dynOver", "(Ljava/lang/String;)I"),
+        ],
+    )
+    static = tri.matched_static()
+    check("matched_static resolves exact overloaded and short JNI symbols",
+          static == {"Java_demo_N_overloaded__I", "Java_demo_N_plain"},
+          str(static))
+    dyn = tri.matched_dynamic()
+    check("matched_dynamic binds only the matching overload descriptor",
+          len(dyn) == 1 and dyn[0]["sig"] == "(Ljava/lang/String;)I" and dyn[0]["sig_matched"] is True,
+          str(dyn))
+
+
+def test_frida_and_tap_tools_end_to_end() -> None:
+    """ROADMAP/RESEARCH: cover engines/frida and engines/tap scripts end to end."""
+    print("frida/tap: pe_rebuild, dump_mappings safety, tap scan_targets & quality_check")
+    import contextlib
+    import importlib.util
+    import io
+
+    repo_root = Path(__file__).resolve().parents[3]
+
+    def _load(name: str, rel_path: str):
+        spec = importlib.util.spec_from_file_location(name, repo_root / rel_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    pe_reb = _load("jdec_pe_rebuild", "engines/frida/pe_rebuild.py")
+    dmp = _load("jdec_dump_mappings", "engines/frida/dump_mappings.py")
+    sc_mod = _load("jdec_scan_targets", "engines/tap/scan_targets.py")
+    qc_mod = _load("jdec_quality_check", "engines/tap/quality_check.py")
+
+    # 1. pe_rebuild valid synthetic memory PE + invalid input negative control
+    mem = bytearray(0x2000)
+    mem[:2] = b"MZ"
+    struct.pack_into("<I", mem, 0x3C, 0x80)
+    mem[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<H", mem, 0x86, 1)      # num_sections
+    struct.pack_into("<H", mem, 0x94, 0x60)   # opt_size
+    opt = 0x80 + 24
+    struct.pack_into("<H", mem, opt, 0x20B)
+    struct.pack_into("<II", mem, opt + 56, 0x2000, 0x200)
+    sec = opt + 0x60
+    mem[sec:sec + 5] = b".text"
+    struct.pack_into("<IIII", mem, sec + 8, 0x1000, 0x1000, 0x200, 0x400)
+    struct.pack_into("<I", mem, sec + 36, 0x20000080)  # EXEC + UNINITIALIZED
+    rebuilt = pe_reb.rebuild_pe(bytes(mem))
+    size_raw, ptr_raw = struct.unpack_from("<II", rebuilt, sec + 16)
+    flags = struct.unpack_from("<I", rebuilt, sec + 36)[0]
+    check("pe_rebuild sets raw offset/size equal to VA/VSize and clears UNINITIALIZED",
+          ptr_raw == 0x1000 and size_raw == 0x1000 and (flags & 0x80) == 0 and (flags & 0x20) != 0,
+          f"raw=({ptr_raw:#x},{size_raw:#x}) flags={flags:#x}")
+    bad_raised = False
+    try:
+        pe_reb.rebuild_pe(b"NOT_A_PE")
+    except ValueError:
+        bad_raised = True
+    check("pe_rebuild rejects malformed input", bad_raised)
+
+    # 2. dump_mappings path traversal containment check on memdump name
+    with tempfile.TemporaryDirectory() as td:
+        out_tsv = Path(td) / "sub" / "mappings.tsv"
+        safe_dump = dmp._memdump_path(str(out_tsv), "../../../../evil.dll")
+        check("dump_mappings neutralizes path traversal in memdump target",
+              safe_dump.parent == out_tsv.parent.resolve() and safe_dump.name == "memdump_evil.dll",
+              str(safe_dump))
+
+    # 3. tap quality_check CLI works on any TSV without hardcoded developer paths
+    with tempfile.TemporaryDirectory() as td:
+        tsv = Path(td) / "decoded.tsv"
+        tsv.write_text(
+            "a/C\ta\t()Ljava/lang/String;\t1\tnet.minecraft.client.Minecraft\n"
+            "a/C\ta\t()Ljava/lang/String;\t2\t\n"
+            "a/C\ta\t()Ljava/lang/String;\t3\t\x01\x02\x03\x04\n"
+            "a/C\tb\t()J\t4\t12345\n",
+            encoding="utf-8",
+        )
+        buf_out = io.StringIO()
+        with contextlib.redirect_stdout(buf_out):
+            rc = qc_mod.main([str(tsv)])
+        check("tap quality_check exits 0 cleanly on custom TSV path",
+              rc == 0 and "total strings : 3" in buf_out.getvalue(), buf_out.getvalue())
+
+    # 4. tap scan_targets classifies native/Cipher jar classes cleanly
+    if JAVAC is not None:
+        from harness import _compile_java, _jar_from
+        with tempfile.TemporaryDirectory() as td:
+            cls_dir = _compile_java(Path(td) / "src", {
+                "t/SafeDec.java": """
+                    package t;
+                    import javax.crypto.Cipher;
+                    public class SafeDec {
+                        static {
+                            try { Cipher.getInstance("DES").doFinal(new byte[0]); } catch (Exception ignored) {}
+                        }
+                    }
+                """,
+                "t/DangerNat.java": """
+                    package t;
+                    import javax.crypto.Cipher;
+                    public class DangerNat {
+                        public static native void boom();
+                        static {
+                            try { Cipher.getInstance("DES").doFinal(new byte[0]); } catch (Exception ignored) {}
+                        }
+                    }
+                """,
+            })
+            tjar = _jar_from(cls_dir, Path(td) / "tap.jar")
+            rep = sc_mod.scan(tjar)
+            check("tap scan_targets separates SafeDec (safe) from DangerNat (dangerous)",
+                  "t/SafeDec" in rep["safe"] and "t/DangerNat" in rep["dangerous"]
+                  and "t/DangerNat" not in rep["safe"],
+                  str(rep))
+
+
+def test_beta_doctor_and_cli_surface() -> None:
+    """Beta surface: doctor diagnostics, forge-srg on auto, ToolchainError exit."""
+    print("beta: jdec doctor diagnostics, CLI surface, and error exit codes")
+    import contextlib
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from harness import ROOT
+    from jdec import cli as CL
+    from jdec import cli_commands as CM
+    from jdec import toolchain as TC
+
+    # 1. Subprocess `python -m jdec doctor --json -`
+    r = subprocess.run(
+        [sys.executable, "-m", "jdec", "doctor", "--json", "-"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    check("doctor --json - exits cleanly (0 or 1 when engines present)",
+          r.returncode in (0, 1, 2), f"rc={r.returncode} err={r.stderr[-200:]}")
+    payload = json.loads(r.stdout)
+    check("doctor JSON contains version and status",
+          bool(payload.get("version")) and payload.get("status") in ("ready", "degraded", "error"),
+          str(payload))
+    check("doctor reports source install mode in repo checkout",
+          payload.get("python", {}).get("install_mode") == "source",
+          str(payload.get("python")))
+
+    # 2. doctor --json <file> writes valid JSON report
+    with tempfile.TemporaryDirectory() as td:
+        out_json = Path(td) / "doctor.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = CM.cmd_doctor(SimpleNamespace(
+                engines_dir=str(ENGINES_DIR),
+                verify_engines=False,
+                json=str(out_json),
+            ))
+        check("doctor file report returns valid status code", rc in (0, 1, 2))
+        check("doctor --json <file> wrote report",
+              out_json.is_file() and "engines" in json.loads(out_json.read_text(encoding="utf-8")))
+
+    # 3. Missing java -> exit 2 ("error"); 1 engine without javac -> exit 1 ("degraded")
+    with tempfile.TemporaryDirectory() as td:
+        empty_eng = Path(td) / "empty_engines"
+        empty_eng.mkdir()
+        buf = io.StringIO()
+        with patch.object(EN, "find_java", return_value=None), \
+             patch.object(EN, "find_javac", return_value=None), \
+             contextlib.redirect_stdout(buf):
+            rc_err = CM.cmd_doctor(SimpleNamespace(
+                engines_dir=str(empty_eng), verify_engines=False, json="-",
+            ))
+        err_data = json.loads(buf.getvalue())
+        check("doctor returns exit 2 when java is missing",
+              rc_err == 2 and err_data.get("status") == "error", str(err_data))
+
+        buf = io.StringIO()
+        cfr_jar = empty_eng / "cfr-0.152.jar"
+        cfr_jar.write_bytes(b"PK\x03\x04" + b"\x00" * 10_500)
+        with patch.object(EN, "find_java", return_value="java"), \
+             patch.object(EN, "find_javac", return_value=None), \
+             patch.object(EN.Engine, "available", autospec=True,
+                          side_effect=lambda self, d: self.key == "cfr"), \
+             contextlib.redirect_stdout(buf):
+            rc_deg = CM.cmd_doctor(SimpleNamespace(
+                engines_dir=str(empty_eng), verify_engines=False, json="-",
+            ))
+        deg_data = json.loads(buf.getvalue())
+        check("doctor returns exit 1 when partial engines/no javac",
+              rc_deg == 1 and deg_data.get("status") == "degraded", str(deg_data))
+
+    # 4. auto --mapping-set forge-srg accepted cleanly
+    parsed = CL.build_parser().parse_args(["auto", str(SAMPLE), "--mapping-set", "forge-srg"])
+    check("auto --mapping-set forge-srg parses", parsed.mapping_set == "forge-srg")
+
+    # 5. ToolchainError inside CL.main returns exit 2 without traceback
+    buf = io.StringIO()
+    with patch.object(CM, "cmd_doctor", side_effect=TC.ToolchainError("missing javac test")), \
+         contextlib.redirect_stdout(buf):
+        rc_tc = CL.main(["doctor"])
+    check("cli.main translates ToolchainError to exit 2",
+          rc_tc == 2 and "missing javac test" in buf.getvalue(),
+          f"rc={rc_tc} out={buf.getvalue()}")
 

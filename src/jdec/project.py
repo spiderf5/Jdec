@@ -29,7 +29,6 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import classfile as CF
 from . import mcmod as MM
 from . import probe as PB
 from . import toolchain as TC
@@ -993,24 +992,14 @@ def export_project(
     if prof:
         resolved_mc = resolved_mc or prof.mc_version
         flavor = prof.mc_flavor
-
-    # Check bytecode major version from first valid classfile
-    if source_jar.is_file() and source_jar.suffix.lower() == ".jar":
-        try:
-            with zipfile.ZipFile(source_jar) as z:
-                for name in z.namelist():
-                    if name.endswith(".class") and not name.startswith("META-INF/"):
-                        data = z.read(name)
-                        try:
-                            cf = CF.parse(data)
-                        except Exception:
-                            continue
-                        if cf.major == 52: java_ver = "8"
-                        elif cf.major == 61: java_ver = "17"
-                        elif cf.major >= 65: java_ver = "21"
-                        break
-        except Exception:
-            pass
+        if prof.java_versions:
+            dom = max(prof.java_versions, key=lambda k: prof.java_versions[k])
+            if dom == "8":
+                java_ver = "8"
+            elif dom == "17":
+                java_ver = "17"
+            elif dom.isdigit() and int(dom) >= 21:
+                java_ver = "21"
 
     # 2. Bundle runtime mocks and singletons into libs/
     stats["stubs_sources_only"] = 0
@@ -1037,6 +1026,8 @@ def export_project(
         file_plans: list[dict] = []
         renames_by_pkg: dict[str, dict[str, str]] = {}
         full_class_renames: dict[str, str] = {}
+        dir_stems_cache: dict[Path, list[tuple[Path, str]]] = {}
+        claimed_stems: dict[Path, set[str]] = {}
 
         # Pass 1: Plan destinations and collect class renames for reserved names and case twin collisions
         for j_file in actual_src.rglob("*.java"):
@@ -1059,19 +1050,28 @@ def export_project(
             elif "%" in stem:
                 raw_stem = urllib.parse.unquote(stem)
                 orig_cls = raw_stem
-                parent_siblings = [
-                    urllib.parse.unquote(p.stem).lower()
-                    for p in j_file.parent.glob("*.java") if p != j_file
-                ]
+                parent = j_file.parent
+                entries_in_dir = dir_stems_cache.get(parent)
+                if entries_in_dir is None:
+                    entries_in_dir = [
+                        (p, urllib.parse.unquote(p.stem).lower())
+                        for p in parent.glob("*.java")
+                    ]
+                    dir_stems_cache[parent] = entries_in_dir
+                    claimed_stems[parent] = {sl for _, sl in entries_in_dir}
+                parent_siblings = {sl for p, sl in entries_in_dir if p != j_file}
+                used_stems = claimed_stems[parent]
                 if raw_stem.lower() in parent_siblings or os.name == "nt":
                     twin_cand = f"{raw_stem}_Twin"
                     counter = 1
-                    while any(urllib.parse.unquote(p.stem).lower() == twin_cand.lower() for p in j_file.parent.glob("*.java")):
+                    while twin_cand.lower() in used_stems:
                         counter += 1
                         twin_cand = f"{raw_stem}_Twin{counter}"
+                    used_stems.add(twin_cand.lower())
                     renamed_cls = twin_cand
                     parts[-1] = f"{renamed_cls}.java"
                 else:
+                    used_stems.add(raw_stem.lower())
                     parts[-1] = f"{raw_stem}.java"
                     if raw_stem != stem:
                         renamed_cls = raw_stem
@@ -1095,8 +1095,41 @@ def export_project(
                 "renamed_cls": renamed_cls,
             })
 
-        # Pass 2: Apply cross-file reference rewriting and compilation sanitation
+        # Pass 2: Build SourceTypeIndex from the actual input sources (target_src
+        # has not been populated yet) and alias any renamed classes so cross-class
+        # unboxing operands like `other.field` resolve even before cleaning.
         type_index = build_source_type_index(target_src)
+        for item in file_plans:
+            try:
+                type_index.add_file(item["src"].read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        for item in file_plans:
+            r_cls = item["renamed_cls"]
+            o_cls = item["orig_cls"]
+            if r_cls and r_cls != o_cls:
+                if o_cls in type_index.fields:
+                    type_index.fields.setdefault(r_cls, type_index.fields[o_cls])
+                if o_cls in type_index.supers:
+                    type_index.supers.setdefault(r_cls, type_index.supers[o_cls])
+
+        fqcn_pats = [
+            (old_fqcn, new_fqcn, re.compile(r"\b" + re.escape(old_fqcn) + r"\b"))
+            for old_fqcn, new_fqcn in full_class_renames.items()
+        ]
+        pkg_self_pats: dict[str, dict[str, tuple[str, re.Pattern[str], re.Pattern[str], re.Pattern[str]]]] = {}
+        pkg_sib_pats: dict[str, dict[str, tuple[str, re.Pattern[str]]]] = {}
+        for rpkg, rmap in renames_by_pkg.items():
+            sp = pkg_self_pats.setdefault(rpkg, {})
+            bp = pkg_sib_pats.setdefault(rpkg, {})
+            for old_name, new_name in rmap.items():
+                esc = re.escape(old_name)
+                id_re = re.compile(r"\b" + esc + r"\b")
+                decl_re = re.compile(r"\b(class|interface|enum|record)\s+" + esc + r"\b")
+                call_re = re.compile(r"\b" + esc + r"\s*\(")
+                sp[old_name] = (new_name, decl_re, call_re, id_re)
+                bp[old_name] = (new_name, id_re)
+
         for item in file_plans:
             j_file = item["src"]
             dest_file = item["dest"]
@@ -1108,27 +1141,29 @@ def export_project(
             original_code = code  # REVIEW 2.4: untouched decompiler output
 
             # 1. Update fully qualified class references and imports across all packages
-            for old_fqcn, new_fqcn in full_class_renames.items():
-                code = re.sub(r"\b" + re.escape(old_fqcn) + r"\b", new_fqcn, code)
+            for old_fqcn, new_fqcn, pat in fqcn_pats:
+                if old_fqcn in code:
+                    code = pat.sub(new_fqcn, code)
 
             # 2. Update references for renamed classes in the same package
-            pkg_renames = renames_by_pkg.get(pkg, {})
-            for old_name, new_name in pkg_renames.items():
+            for old_name, (new_name, decl_re, call_re, id_re) in pkg_self_pats.get(pkg, {}).items():
+                if old_name not in code:
+                    continue
                 if renamed_cls == new_name and orig_cls == old_name:
                     # Within the renamed class's own file: update declaration, constructors, and self-types
-                    code = re.sub(r"\b(class|interface|enum|record)\s+" + re.escape(old_name) + r"\b", r"\1 " + new_name, code)
-                    code = re.sub(r"\b" + re.escape(old_name) + r"\s*\(", new_name + "(", code)
-                    code = re.sub(r"\b" + re.escape(old_name) + r"\b", new_name, code)
+                    code = decl_re.sub(r"\1 " + new_name, code)
+                    code = call_re.sub(new_name + "(", code)
+                    code = id_re.sub(new_name, code)
                 else:
                     # Sibling class in the same package using the renamed class
-                    code = re.sub(r"\b" + re.escape(old_name) + r"\b", new_name, code)
+                    code = id_re.sub(new_name, code)
 
             # 3. For any class that imported the renamed class from another package
-            for imported_pkg, imp_renames in renames_by_pkg.items():
+            for imported_pkg, imp_pats in pkg_sib_pats.items():
                 if imported_pkg != pkg:
-                    for old_name, new_name in imp_renames.items():
-                        if f"{imported_pkg}.{new_name}" in code:
-                            code = re.sub(r"\b" + re.escape(old_name) + r"\b", new_name, code)
+                    for old_name, (new_name, id_re) in imp_pats.items():
+                        if old_name in code and f"{imported_pkg}.{new_name}" in code:
+                            code = id_re.sub(new_name, code)
 
             expected_pkg = pkg if pkg else None
             cleaned_code, changes = clean_source_for_compilation(
@@ -1241,6 +1276,91 @@ def export_project(
     return stats
 
 
+def _parse_javac_errors(
+    output: str,
+    error_pat: re.Pattern[str],
+) -> tuple[
+    list[CompilationIssue],
+    dict[Path, list[tuple[int, str]]],
+    dict[tuple[Path, int], list[str]],
+    dict[Path, list[str]],
+]:
+    """Parse multi-line javac diagnostics grouped by (file, line) and source file."""
+    issues: list[CompilationIssue] = []
+    files_to_repatch: dict[Path, list[tuple[int, str]]] = {}
+    err_blocks: dict[tuple[Path, int], list[str]] = {}
+    file_diag_blocks: dict[Path, list[str]] = {}
+    current_key: tuple[Path, int] | None = None
+    current_lines: list[str] = []
+
+    def _flush() -> None:
+        if current_key is not None and current_lines:
+            block_txt = "\n".join(current_lines)
+            err_blocks.setdefault(current_key, []).append(block_txt)
+            file_diag_blocks.setdefault(current_key[0], []).append(block_txt)
+
+    for raw_line in output.splitlines():
+        m_err = error_pat.match(raw_line)
+        if m_err:
+            _flush()
+            f_path_str, line_str, msg = m_err.groups()
+            p = Path(f_path_str)
+            line_no = int(line_str)
+            issues.append(CompilationIssue(file_path=p, line_number=line_no, column=0, message=msg))
+            files_to_repatch.setdefault(p, []).append((line_no, msg))
+            current_key = (p, line_no)
+            current_lines = [raw_line]
+        elif current_key is not None:
+            if re.match(r"^\d+\s+(?:error|errors|warning|warnings|个错误|个警告)\b", raw_line.strip()):
+                _flush()
+                current_key = None
+                current_lines = []
+            else:
+                current_lines.append(raw_line)
+    _flush()
+    return issues, files_to_repatch, err_blocks, file_diag_blocks
+
+
+def _synth_missing_stub(
+    stub_file: Path,
+    pkg_name: str,
+    cls_name: str,
+    grounding: MM.IntermediaryGrounding | None,
+    java_files: list[Path],
+    synth_stubs: list[Path],
+) -> bool:
+    """Create a grounded or minimal placeholder stub class when javac reports it missing."""
+    if stub_file.is_file():
+        return False
+    stub_file.parent.mkdir(parents=True, exist_ok=True)
+    fq = f"{pkg_name}/{cls_name}" if pkg_name else cls_name
+    grounded = (
+        grounding.generate_grounded_stub(fq)
+        if grounding and grounding.has_class(fq) else None
+    )
+    if grounded:
+        stub_file.write_text(grounded, encoding="utf-8")
+    else:
+        pkg_decl = f"package {pkg_name};\n\n" if pkg_name else ""
+        stub_code = (
+            f"{pkg_decl}"
+            f"{SB.STUB_MARKER}\n"
+            f"import java.util.*;\n\n"
+            f"public class {cls_name} {{\n"
+            f"    public {cls_name}() {{}}\n"
+            f"    public static Object dummyField;\n"
+            f"    public Object dummyMember;\n"
+            f"    public static Object dummyMethod(Object... args) {{ return null; }}\n"
+            f"    public Object dummyCall(Object... args) {{ return null; }}\n"
+            f"}}\n"
+        )
+        stub_file.write_text(stub_code, encoding="utf-8")
+    if stub_file not in java_files:
+        java_files.append(stub_file)
+    synth_stubs.append(stub_file)
+    return True
+
+
 def verify_compilation(
     project_dir: Path,
     javac_bin: str = "javac",
@@ -1277,14 +1397,21 @@ def verify_compilation(
     repair_io_failures = 0
     issues: list[CompilationIssue] = []
     output = ""
+    synth_stubs: list[Path] = []
+    error_pat = re.compile(r"^(.+?):(\d+):\s*(?:error|错误):\s*(.+)$")
 
     for pass_num in range(max_repair_passes):
         failures_at_pass_start = repair_io_failures
-        # stubs synthesised in an earlier pass are now on disk: normalise them
-        # before compiling, and re-check hiding invariants introduced by them
+        # On pass 0 scan the exported tree once; on subsequent passes only
+        # normalize newly synthesized stubs and check hiding invariants if stubs grew.
         if java_src_root.is_dir():
-            check_static_hiding_invariance(java_src_root)
-            enrich_safe_fallback_stubs(project_dir)
+            if pass_num == 0:
+                check_static_hiding_invariance(java_src_root)
+                enrich_safe_fallback_stubs(project_dir)
+            elif synth_stubs:
+                check_static_hiding_invariance(java_src_root)
+                enrich_safe_fallback_stubs(project_dir, stub_files=synth_stubs)
+        synth_stubs = []
         tmp_classes = Path(tempfile.mkdtemp(prefix=f"jdec_compile_pass_{pass_num}_"))
         try:
             # Build classpath from libs/*.jar
@@ -1335,16 +1462,9 @@ def verify_compilation(
 
             # Parse javac errors supporting Windows drive letters, Unix paths, and English/localized tags
             # Format: <file>:<line>: error: <message> or <file>:<line>: 错误: <message>
-            error_pat = re.compile(r"^(.+?):(\d+):\s*(?:error|错误):\s*(.+)$", re.M)
-            issues = []
-            files_to_repatch: dict[Path, list[tuple[int, str]]] = {}
-
-            for match in error_pat.finditer(output):
-                f_path_str, line_str, msg = match.groups()
-                p = Path(f_path_str)
-                line_no = int(line_str)
-                issues.append(CompilationIssue(file_path=p, line_number=line_no, column=0, message=msg))
-                files_to_repatch.setdefault(p, []).append((line_no, msg))
+            issues, files_to_repatch, err_blocks, file_diag_blocks = _parse_javac_errors(
+                output, error_pat
+            )
 
             # Apply automatic line-level repairs
             pass_repairs = 0
@@ -1360,7 +1480,7 @@ def verify_compilation(
                             if 0 < l_num <= len(lines):
                                 bad_line = lines[l_num - 1]
                                 # Repair 1: Duplicate method or variable definition -> comment it out
-                                if ("already defined" in msg) or ("已在类" in msg and "定义" in msg) or ("already defined" in output):
+                                if ("already defined" in msg) or ("已在类" in msg and "定义" in msg):
                                     brace_count = bad_line.count("{") - bad_line.count("}")
                                     lines[l_num - 1] = "// [jdec: auto-commented duplicate declaration] " + bad_line
                                     if brace_count > 0:
@@ -1372,10 +1492,11 @@ def verify_compilation(
                                     modified = True
                                     pass_repairs += 1
                                 # Repair 2: Ambiguous method overload with untyped null
-                                elif ("ambiguous" in msg) or ("不明确" in msg) or ("ambiguous" in output):
+                                elif ("ambiguous" in msg) or ("不明确" in msg):
                                     if "null" in bad_line:
                                         cast_type = "Object"
-                                        m_type = re.search(r"both method \w+\(([^),]+)", output)
+                                        diag_txt = "\n".join(err_blocks.get((file_path, l_num), ()))
+                                        m_type = re.search(r"both method \w+\(([^),]+)", diag_txt or output)
                                         if m_type:
                                             cast_type = m_type.group(1).strip()
                                         lines[l_num - 1] = bad_line.replace("null", f"({cast_type}) null", 1)
@@ -1459,75 +1580,41 @@ def verify_compilation(
                 if file_path.is_file():
                     try:
                         code_txt = file_path.read_text(encoding="utf-8", errors="replace")
+                        file_diag = "\n".join(file_diag_blocks.get(file_path, ()))
+                        if not file_diag:
+                            continue
+                        imported_simples: set[str] = set()
                         for imp_match in re.finditer(r"import\s+([\w.]+)\.([A-Za-z0-9_$]+);", code_txt):
                             pkg_name, cls_name = imp_match.groups()
+                            imported_simples.add(cls_name)
                             is_missing_pkg = (
-                                f"package {pkg_name} does not exist" in output
-                                or f"程序包 {pkg_name} 不存在" in output
-                                or f"程序包{pkg_name}不存在" in output
+                                f"package {pkg_name} does not exist" in file_diag
+                                or f"程序包 {pkg_name} 不存在" in file_diag
+                                or f"程序包{pkg_name}不存在" in file_diag
                             )
                             is_missing_cls = (
-                                f"class {cls_name}" in output
-                                or f"类 {cls_name}" in output
-                                or f"类{cls_name}" in output
+                                f"class {cls_name}" in file_diag
+                                or f"类 {cls_name}" in file_diag
+                                or f"类{cls_name}" in file_diag
                             )
                             if is_missing_pkg or is_missing_cls:
-                                stub_dir = java_src_root / Path(*pkg_name.split("."))
-                                stub_file = stub_dir / f"{cls_name}.java"
-                                if not stub_file.is_file():
-                                    stub_dir.mkdir(parents=True, exist_ok=True)
-                                    grounded = grounding.generate_grounded_stub(f"{pkg_name}/{cls_name}") if grounding and grounding.has_class(f"{pkg_name}/{cls_name}") else None
-                                    if grounded:
-                                        stub_file.write_text(grounded, encoding="utf-8")
-                                    else:
-                                        stub_code = (
-                                            f"package {pkg_name};\n\n"
-                                            f"{SB.STUB_MARKER}\n"
-                                            f"import java.util.*;\n\n"
-                                            f"public class {cls_name} {{\n"
-                                            f"    public {cls_name}() {{}}\n"
-                                            f"    public static Object dummyField;\n"
-                                            f"    public Object dummyMember;\n"
-                                            f"    public static Object dummyMethod(Object... args) {{ return null; }}\n"
-                                            f"    public Object dummyCall(Object... args) {{ return null; }}\n"
-                                            f"}}\n"
-                                        )
-                                        stub_file.write_text(stub_code, encoding="utf-8")
-                                    if stub_file not in java_files:
-                                        java_files.append(stub_file)
+                                stub_file = java_src_root / Path(*pkg_name.split(".")) / f"{cls_name}.java"
+                                if _synth_missing_stub(stub_file, pkg_name, cls_name,
+                                                       grounding, java_files, synth_stubs):
                                     pass_repairs += 1
 
-                        for sym_m in re.finditer(r"(?:symbol|符号):\s+(?:class|类)\s+([A-Za-z0-9_$]+)", output):
+                        pkg_name = ""
+                        for fl in code_txt.splitlines()[:5]:
+                            if fl.strip().startswith("package "):
+                                pkg_name = fl.strip()[8:].rstrip(";").strip()
+                                break
+                        for sym_m in re.finditer(r"(?:symbol|符号):\s+(?:class|类)\s+([A-Za-z0-9_$]+)", file_diag):
                             cls_name = sym_m.group(1)
-                            pkg_dir = file_path.parent
-                            stub_file = pkg_dir / f"{cls_name}.java"
-                            if not stub_file.is_file():
-                                pkg_name = ""
-                                first_lines = code_txt.splitlines()[:5]
-                                for fl in first_lines:
-                                    if fl.strip().startswith("package "):
-                                        pkg_name = fl.strip()[8:].rstrip(";").strip()
-                                        break
-                                grounded = grounding.generate_grounded_stub(f"{pkg_name}/{cls_name}" if pkg_name else cls_name) if grounding and grounding.has_class(f"{pkg_name}/{cls_name}" if pkg_name else cls_name) else None
-                                if grounded:
-                                    stub_file.write_text(grounded, encoding="utf-8")
-                                else:
-                                    pkg_decl = f"package {pkg_name};\n\n" if pkg_name else ""
-                                    stub_code = (
-                                        f"{pkg_decl}"
-                                        f"{SB.STUB_MARKER}\n"
-                                        f"import java.util.*;\n\n"
-                                        f"public class {cls_name} {{\n"
-                                        f"    public {cls_name}() {{}}\n"
-                                        f"    public static Object dummyField;\n"
-                                        f"    public Object dummyMember;\n"
-                                        f"    public static Object dummyMethod(Object... args) {{ return null; }}\n"
-                                        f"    public Object dummyCall(Object... args) {{ return null; }}\n"
-                                        f"}}\n"
-                                    )
-                                    stub_file.write_text(stub_code, encoding="utf-8")
-                                if stub_file not in java_files:
-                                    java_files.append(stub_file)
+                            if cls_name in imported_simples:
+                                continue
+                            stub_file = file_path.parent / f"{cls_name}.java"
+                            if _synth_missing_stub(stub_file, pkg_name, cls_name,
+                                                   grounding, java_files, synth_stubs):
                                 pass_repairs += 1
                     except Exception as exc:
                         repair_io_failures += 1

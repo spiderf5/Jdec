@@ -115,53 +115,53 @@ _ARTIFACTS: dict[str, list[tuple[str, str]]] = {
 }
 
 
-def find_java() -> str | None:
+def _find_jdk_bin(tool: str) -> str | None:
+    """Locate *tool* (``java`` / ``javac``) honoring env, settings, and bundled JDK."""
+    from . import config as CFG
+    suffix = ".exe" if os.name == "nt" else ""
+    homes: list[Path] = []
     jh = os.environ.get("JAVA_HOME")
     if jh:
-        candidate = Path(jh) / "bin" / ("java.exe" if os.name == "nt" else "java")
-        if candidate.is_file():
-            return str(candidate)
-    exe = shutil.which("java")
+        homes.append(Path(jh))
+    cfg_jh = CFG.load_settings().get("java_home")
+    if cfg_jh:
+        homes.append(Path(cfg_jh))
+    bundled = CFG.bundled_jdk_dir()
+    if bundled is not None:
+        homes.append(bundled)
+    for home in homes:
+        cand = home / "bin" / f"{tool}{suffix}"
+        if cand.is_file():
+            return str(cand)
+    exe = shutil.which(tool)
     if exe:
         return exe
-    for c in (
-        r"C:\Program Files\Java\jdk-21\bin\java.exe",
-        r"C:\Program Files\Zulu\zulu-21\bin\java.exe",
-        r"C:\Program Files\Eclipse Adoptium\jdk-21\bin\java.exe",
-        r"C:\Program Files\Java\jdk-17\bin\java.exe",
-        r"C:\Program Files\Zulu\zulu-17\bin\java.exe",
-        r"C:\Program Files\Eclipse Adoptium\jdk-17\bin\java.exe",
+    if tool == "javac":
+        j = find_java()
+        if j:
+            cand = Path(j).with_name(f"javac{suffix}")
+            if cand.is_file():
+                return str(cand)
+    for root in (
+        r"C:\Program Files\Java\jdk-21",
+        r"C:\Program Files\Zulu\zulu-21",
+        r"C:\Program Files\Eclipse Adoptium\jdk-21",
+        r"C:\Program Files\Java\jdk-17",
+        r"C:\Program Files\Zulu\zulu-17",
+        r"C:\Program Files\Eclipse Adoptium\jdk-17",
     ):
-        if Path(c).exists():
-            return c
+        cand = Path(root) / "bin" / f"{tool}{suffix}"
+        if cand.exists():
+            return str(cand)
     return None
+
+
+def find_java() -> str | None:
+    return _find_jdk_bin("java")
 
 
 def find_javac() -> str | None:
-    jh = os.environ.get("JAVA_HOME")
-    if jh:
-        candidate = Path(jh) / "bin" / ("javac.exe" if os.name == "nt" else "javac")
-        if candidate.is_file():
-            return str(candidate)
-    exe = shutil.which("javac")
-    if exe:
-        return exe
-    j = find_java()
-    if j:
-        candidate = Path(j).parent / ("javac.exe" if os.name == "nt" else "javac")
-        if candidate.is_file():
-            return str(candidate)
-    for c in (
-        r"C:\Program Files\Java\jdk-21\bin\javac.exe",
-        r"C:\Program Files\Zulu\zulu-21\bin\javac.exe",
-        r"C:\Program Files\Eclipse Adoptium\jdk-21\bin\javac.exe",
-        r"C:\Program Files\Java\jdk-17\bin\javac.exe",
-        r"C:\Program Files\Zulu\zulu-17\bin\javac.exe",
-        r"C:\Program Files\Eclipse Adoptium\jdk-17\bin\javac.exe",
-    ):
-        if Path(c).exists():
-            return c
-    return None
+    return _find_jdk_bin("javac")
 
 
 

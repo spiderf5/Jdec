@@ -38,6 +38,12 @@ _INT_BIN = {
     0x78: lambda a, b: a << (b & 0x1F), 0x7A: lambda a, b: a >> (b & 0x1F),
     0x7C: lambda a, b: (a & 0xFFFFFFFF) >> (b & 0x1F),
 }
+_INT_UNARY = {
+    0x74: lambda v: -v,
+    0x91: lambda v: ((v & 0xFF) - 0x100 if (v & 0xFF) > 0x7F else (v & 0xFF)),
+    0x92: lambda v: v & 0xFFFF,
+    0x93: lambda v: ((v & 0xFFFF) - 0x10000 if (v & 0xFFFF) > 0x7FFF else (v & 0xFFFF)),
+}
 _IF_ICMP = {0x9F: lambda a, b: a == b, 0xA0: lambda a, b: a != b,
             0xA1: lambda a, b: a < b, 0xA2: lambda a, b: a >= b,
             0xA3: lambda a, b: a > b, 0xA4: lambda a, b: a <= b}
@@ -265,18 +271,28 @@ def _check_structural(kind, group, start, end, sh, eh, cf, bad, gi):
 
 def _check_fold(kind, group, start, end, sh, eh, cf, bad, gi):
     before = [s for e in group for s in e.before]
-    if len(before) != 3:
-        bad(kind, "fold must touch exactly three instructions", gi)
-        return
-    a, b, op = before
     ev = group[0].evidence
-    v1, v2 = _const_value(cf, a), _const_value(cf, b)
-    calc = _INT_BIN.get(op.op)
-    if v1 is None or v2 is None or calc is None:
-        bad(kind, "folded window is not two int constants and a binop", gi)
+    if len(before) == 2:
+        a, op = before
+        v = _const_value(cf, a)
+        u_calc = _INT_UNARY.get(op.op)
+        if v is None or u_calc is None:
+            bad(kind, "unary fold window is not a constant and unary op", gi)
+            return
+        raw = u_calc(v) & 0xFFFFFFFF
+        value = raw if raw < 0x80000000 else raw - 0x100000000
+    elif len(before) == 3:
+        a, b, op = before
+        v1, v2 = _const_value(cf, a), _const_value(cf, b)
+        calc = _INT_BIN.get(op.op)
+        if v1 is None or v2 is None or calc is None:
+            bad(kind, "folded window is not two int constants and a binop", gi)
+            return
+        raw = calc(v1, v2) & 0xFFFFFFFF
+        value = raw if raw < 0x80000000 else raw - 0x100000000
+    else:
+        bad(kind, "fold must touch two or three instructions", gi)
         return
-    raw = calc(v1, v2) & 0xFFFFFFFF
-    value = raw if raw < 0x80000000 else raw - 0x100000000
     if value != ev.get("result"):
         bad(kind, "recorded result does not match the JVM int semantics", gi)
     produced = end_by_pc_safe(end, op.pc)
@@ -299,17 +315,22 @@ def _check_predicate(kind, group, start, end, sh, eh, cf, bad, gi):
         decided = None if v is None else _IF_UNARY[branch.op](v)
     elif branch.op in _IF_ICMP and len(before) == 3:
         v1, v2 = _const_value(cf, before[0]), _const_value(cf, before[1])
-        decided = None if None in (v1, v2) else _IF_ICMP[branch.op](v1, v2)
-    elif branch.op in _IF_ICMP and len(before) == 2:
-        x1, x2 = _load_slot(before[0]), _load_slot(before[1])
-        if x1 is not None and x1 == x2:
-            decided = branch.op in (0x9F, 0xA2, 0xA4)
+        if v1 is not None and v2 is not None:
+            decided = _IF_ICMP[branch.op](v1, v2)
+        else:
+            x1, x2 = _load_slot(before[0]), _load_slot(before[1])
+            is_iload = before[0].op in (0x15, 0x1A, 0x1B, 0x1C, 0x1D) and \
+                before[1].op in (0x15, 0x1A, 0x1B, 0x1C, 0x1D)
+            if is_iload and x1 is not None and x1 == x2:
+                decided = branch.op in (0x9F, 0xA2, 0xA4)
     elif branch.op in (0xC6, 0xC7) and len(before) == 2 \
             and before[0].op == 0x01:
         decided = branch.op == 0xC6
-    elif branch.op in (0xA5, 0xA6) and len(before) == 2:
+    elif branch.op in (0xA5, 0xA6) and len(before) == 3:
         x1, x2 = _load_slot(before[0]), _load_slot(before[1])
-        if x1 is not None and x1 == x2:
+        is_aload = before[0].op in (0x19, 0x2A, 0x2B, 0x2C, 0x2D) and \
+            before[1].op in (0x19, 0x2A, 0x2B, 0x2C, 0x2D)
+        if is_aload and x1 is not None and x1 == x2:
             decided = branch.op == 0xA5
     if decided is None:
         bad(kind, "predicate shape is not a constant or same-local test", gi)
@@ -356,8 +377,13 @@ def _check_thread(kind, group, start, end, sh, eh, cf, bad, gi):
     ev = group[0].evidence
     start_by_pc = _by_pc(start)
     snap = start_by_pc.get(group[0].before[0].pc)
-    if snap is None or snap.op not in (OP_GOTO, OP_GOTO_W):
-        bad(kind, "threaded instruction is not a goto", gi)
+    is_threadable = snap is not None and (
+        snap.op in (OP_GOTO, OP_GOTO_W)
+        or (0x99 <= snap.op <= 0xA6)
+        or snap.op in (0xC6, 0xC7)
+    )
+    if not is_threadable:
+        bad(kind, "threaded instruction is not a jump or branch", gi)
         return
     chain = list(ev.get("chain") or [])
     if len(set(chain)) != len(chain) or not chain or chain[0] != snap.pc:

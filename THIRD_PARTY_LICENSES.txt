@@ -1,0 +1,35 @@
+jdec Third-Party Software Notices and Licenses
+===================================================
+
+jdec itself is licensed under the MIT License (see LICENSE).
+
+When packaged as a standalone desktop bundle, jdec may include or manage the
+following third-party components, each governed by its own license terms:
+
+1. CFR (0.152)
+   - Homepage: https://www.benf.org/other/cfr/
+   - Artifact: cfr-0.152.jar
+   - License: MIT License
+
+2. Vineflower (1.11.1)
+   - Homepage: https://vineflower.org/
+   - Artifact: vineflower-1.11.1.jar
+   - License: Apache License, Version 2.0
+
+3. Procyon (0.6.0)
+   - Homepage: https://github.com/mstrobel/procyon
+   - Artifacts: procyon-compilertools-0.6.0.jar, procyon-core-0.6.0.jar
+   - License: Apache License, Version 2.0
+
+4. Bundled OpenJDK / Eclipse Temurin Runtime (when distributed in standalone desktop bundles)
+   - License: GNU General Public License, version 2, with the Classpath Exception (GPLv2+CE)
+   - Notice: Standard Java Runtime / JDK modules trimmed via jlink for executing decompiler
+     engines, javac compilation checks, and javap inspection cleanly offline.
+
+5. Optional: Ghidra Headless (11.0.3_PUBLIC) (downloaded on demand only via --with-ghidra)
+   - Homepage: https://ghidra-sre.org/
+   - License: Apache License, Version 2.0
+
+6. Python Standard Runtime & PyInstaller Bootloader (when frozen as standalone desktop binary)
+   - Python: Python Software Foundation License (PSF-2.0)
+   - PyInstaller Bootloader: GPL v2 with special exception permitting bundling non-GPL applications

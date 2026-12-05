@@ -1400,30 +1400,57 @@ class Devirtualizer:
                 for item in zin.infolist():
                     if not item.filename.endswith(".class"):
                         continue
-                    if "CodePool" in item.filename or "Program" in item.filename:
-                        stats["classes_seen"] += 1
-                        try:
-                            cf = CF.parse(zin.read(item.filename))
-                            stats["classes_parsed"] += 1
-                            fields, _ = CS.collect_fields(cf)
-                            op_streams = None
-                            consts = []
-                            for f_name, f_val in fields.items():
-                                if "OPCODE" in f_name.upper() or "STREAM" in f_name.upper():
-                                    rows = CS.rows_of(f_val)
-                                    if rows:
-                                        op_streams = rows
-                                elif "CONST" in f_name.upper():
-                                    c_rows = CS.rows_of(f_val)
-                                    if c_rows:
-                                        consts = c_rows
-
-                            if op_streams:
-                                for idx, row in enumerate(op_streams):
-                                    c_list = consts[idx] if idx < len(consts) and isinstance(consts[idx], list) else []
-                                    pool[idx] = VMMethod(code_id=idx, code=row, constants=c_list)
-                        except Exception as exc:  # noqa: BLE001
+                    named_candidate = ("CodePool" in item.filename or "Program" in item.filename)
+                    raw = zin.read(item.filename)
+                    if not named_candidate and b"[[I" not in raw and b"[[B" not in raw:
+                        continue
+                    try:
+                        cf = CF.parse(raw)
+                        fields, _ = CS.collect_fields(cf)
+                    except Exception as exc:  # noqa: BLE001
+                        if named_candidate:
+                            stats["classes_seen"] += 1
                             stats["errors"].append(f"{item.filename}: {exc}")
+                        continue
+                    op_streams = None
+                    consts = []
+                    for f_name, f_val in fields.items():
+                        up = f_name.upper()
+                        if "OPCODE" in up or "STREAM" in up:
+                            rows = CS.rows_of(f_val)
+                            if rows:
+                                op_streams = rows
+                        elif "CONST" in up:
+                            c_rows = CS.rows_of(f_val)
+                            if c_rows:
+                                consts = c_rows
+                    if op_streams is None:
+                        # Obfuscated pool classes often strip `CodePool`/`Program` names
+                        # and `OPCODE`/`CONST` field names: detect static 2D int/byte
+                        # instruction tables paired with static 2D object/string const tables.
+                        static_descs = {
+                            cf.utf8(f.name_index): cf.utf8(f.descriptor_index)
+                            for f in cf.fields
+                            if f.access_flags & CF.ACC_STATIC
+                        }
+                        for f_name, f_val in fields.items():
+                            fdesc = static_descs.get(f_name, "")
+                            if fdesc in ("[[I", "[[B") and op_streams is None:
+                                rows = CS.rows_of(f_val)
+                                if rows:
+                                    op_streams = rows
+                            elif fdesc in ("[[Ljava/lang/Object;", "[[Ljava/lang/String;") and not consts:
+                                c_rows = CS.rows_of(f_val)
+                                if c_rows:
+                                    consts = c_rows
+                    if not named_candidate and op_streams is None:
+                        continue
+                    stats["classes_seen"] += 1
+                    stats["classes_parsed"] += 1
+                    if op_streams:
+                        for idx, row in enumerate(op_streams):
+                            c_list = consts[idx] if idx < len(consts) and isinstance(consts[idx], list) else []
+                            pool[idx] = VMMethod(code_id=idx, code=row, constants=c_list)
         except Exception as exc:  # noqa: BLE001
             stats["errors"].append(f"{input_jar.name}: {exc}")
         return pool, stats

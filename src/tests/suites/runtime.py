@@ -465,3 +465,35 @@ def test_engines_cli_consistency() -> None:
         check("the report uses LF endings",
               b"\r" not in report.read_bytes())
 
+
+def test_benchmark_find_javac_prefers_java_home() -> None:
+    """JAVA_HOME must beat an older/other javac on PATH (e.g. JDK 8 ahead of JDK 21)."""
+    print("benchmark: find_javac prefers JAVA_HOME over PATH")
+    from unittest.mock import patch
+    import benchmark
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        jh_bin = root / "jdk21" / "bin"
+        path_bin = root / "jdk8" / "bin"
+        jh_bin.mkdir(parents=True)
+        path_bin.mkdir(parents=True)
+        exe_name = "javac.exe" if os.name == "nt" else "javac"
+        jh_javac = jh_bin / exe_name
+        path_javac = path_bin / exe_name
+        jh_javac.write_text("", encoding="utf-8")
+        path_javac.write_text("", encoding="utf-8")
+
+        with patch.dict(os.environ, {"JAVA_HOME": str(root / "jdk21")}), \
+             patch.object(benchmark.shutil, "which", return_value=str(path_javac)):
+            found = benchmark.find_javac()
+        check("find_javac picks JAVA_HOME over PATH",
+              found is not None and Path(found).resolve() == jh_javac.resolve(),
+              str(found))
+
+        with patch.dict(os.environ, {"JAVA_HOME": ""}), \
+             patch.object(benchmark.shutil, "which", return_value=str(path_javac)):
+            fallback = benchmark.find_javac()
+        check("find_javac falls back to PATH without JAVA_HOME",
+              fallback == str(path_javac), str(fallback))
+

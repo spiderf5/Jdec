@@ -61,7 +61,6 @@ def _cp_load(cf: CF.ClassFile, idx: int):
 def _params_of(desc: str) -> list[str]:
     """Top-level parameter types of a method descriptor."""
     out, i, cur = [], 1, ""
-    depth = 0
     while i < len(desc) and desc[i] != ")":
         ch = desc[i]
         cur += ch
@@ -143,7 +142,6 @@ def extract(jar: Path) -> tuple[Counter, dict[str, set]]:
                         args = [stack[-len(want) + k][1]
                                 for k in range(len(want))]
                         del stack[-len(want):]
-                        key = (self_name, mname, desc, tuple(args))
                         sites.setdefault(self_name, set()).add(
                             (mname, desc, *args))
                         shapes[f"{mname}{desc}"] += 1

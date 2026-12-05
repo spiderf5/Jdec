@@ -9,6 +9,7 @@ instead of silent.
 
 from __future__ import annotations
 
+import functools
 import math
 import struct
 import time
@@ -33,13 +34,66 @@ _BUDGET_DEFAULTS = dict(steps=200_000, wall_seconds=2.0, max_depth=16,
 
 
 class Universe:
-    """One side's view of the jar: lazily parsed classes, no JVM."""
+    """One side's view of the jar: lazily parsed classes, optional read-only classpath types."""
 
-    def __init__(self, jar, cache=None):
+    def __init__(self, jar, cache=None, classpath=(), cp_cache=None):
+        import os as _os
         import zipfile
+        from pathlib import Path as _Path
         self._zip = zipfile.ZipFile(jar)
         self._cache = cache if cache is not None else {}
         self._own: dict[str, CF.ClassFile] = {}
+        self._cp_cache = cp_cache if cp_cache is not None else {}
+        raw_cp: list[_Path] = []
+        for entry in (classpath or ()):
+            if not entry:
+                continue
+            s = str(entry)
+            if _os.pathsep in s and not _Path(s).exists():
+                for part in s.split(_os.pathsep):
+                    if part.strip():
+                        raw_cp.append(_Path(part.strip()))
+            else:
+                raw_cp.append(_Path(s))
+        self._cp_paths = raw_cp
+        self._cp_zips: list[zipfile.ZipFile] | None = None
+        self._enum_cache: dict[str, tuple[str, ...] | None] = {}
+        self._code_cache: dict[tuple[int, int], tuple] = {}
+
+    def decoded_code(self, cf: CF.ClassFile, member: CF.Member):
+        """Return cached (CodeInfo, insn_list, pc_to_index_map) for one method."""
+        key = (id(cf), id(member))
+        cached = self._code_cache.get(key)
+        if cached is not None:
+            return cached
+        ci = BC.method_code(cf, member, decode_insns=False)
+        if ci is None or not ci.code:
+            res = (ci, [], {})
+        else:
+            order = BC.decode(ci.code)
+            pc_map = {ins.pc: i for i, ins in enumerate(order)}
+            res = (ci, order, pc_map)
+        self._code_cache[key] = res
+        return res
+
+    def close(self) -> None:
+        try:
+            self._zip.close()
+        except Exception:
+            pass
+        if self._cp_zips:
+            for z in self._cp_zips:
+                try:
+                    z.close()
+                except Exception:
+                    pass
+            self._cp_zips = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
     def load(self, internal: str):
         if internal in self._own:
@@ -68,6 +122,79 @@ class Universe:
             return cf.utf8(entry[1][0])
         return None
 
+    def type_info(self, internal: str) -> tuple[str | None, tuple[str, ...]] | None:
+        """Read-only (super_name, interface_names) across jar and --cp without executing cp code."""
+        if self.known(internal):
+            cf = self.load(internal)
+            if cf is not None:
+                return cf.super_name, tuple(cf.interface_names)
+        sentinel = object()
+        cached = self._cp_cache.get(internal, sentinel)
+        if cached is not sentinel:
+            return cached
+        cf = self._read_cp_class(internal)
+        if cf is not None:
+            info = (cf.super_name, tuple(cf.interface_names))
+            self._cp_cache[internal] = info
+            return info
+        self._cp_cache[internal] = None
+        return None
+
+    def _read_cp_class(self, internal: str) -> CF.ClassFile | None:
+        """Load a read-only ClassFile from classpath jars/dirs without executing its code."""
+        if not self._cp_paths:
+            return None
+        if self._cp_zips is None:
+            import zipfile
+            self._cp_zips = []
+            for p in self._cp_paths:
+                if p.is_file() and zipfile.is_zipfile(p):
+                    try:
+                        self._cp_zips.append(zipfile.ZipFile(p))
+                    except Exception:
+                        pass
+        cls_entry = internal + ".class"
+        for z in self._cp_zips:
+            try:
+                data = z.read(cls_entry)
+            except KeyError:
+                continue
+            try:
+                return CF.parse(data)
+            except Exception:
+                continue
+        for p in self._cp_paths:
+            if p.is_dir():
+                cand = p / cls_entry
+                if cand.is_file():
+                    try:
+                        return CF.parse(cand.read_bytes())
+                    except Exception:
+                        pass
+        return None
+
+    def enum_constants(self, internal: str) -> tuple[str, ...] | None:
+        """Read declared enum constant names from a read-only --cp enum class."""
+        sentinel = object()
+        cached = self._enum_cache.get(internal, sentinel)
+        if cached is not sentinel:
+            return cached
+        if self.known(internal):
+            self._enum_cache[internal] = None
+            return None
+        cf = self._read_cp_class(internal)
+        # ACC_ENUM = 0x4000 (JVMS 4.1 & 4.5)
+        if cf is None or not (cf.access_flags & 0x4000):
+            self._enum_cache[internal] = None
+            return None
+        consts = tuple(
+            cf.utf8(f.name_index)
+            for f in cf.fields
+            if (f.access_flags & 0x4000) and (f.access_flags & CF.ACC_STATIC)
+        )
+        self._enum_cache[internal] = consts
+        return consts
+
 
 class Interp:
     """Execute one method with concrete values on a private heap."""
@@ -84,6 +211,7 @@ class Interp:
         self.depth = 0
         self.count = 0
         self._bsm_cache: dict[int, list] = {}
+        self._method_cache: dict[tuple[str, str, str], tuple] = {}
 
     # -- entry point ----------------------------------------------------
 
@@ -128,36 +256,42 @@ class Interp:
     # -- method resolution ---------------------------------------------
 
     def _find_method(self, cls: str, name: str, desc: str):
+        cache_key = (cls, name, desc)
+        cached = self._method_cache.get(cache_key)
+        if cached is not None:
+            return cached
         current = cls
         for _ in range(32):
             cf = self.universe.load(current) if self.universe.known(current) \
                 else None
             if cf is None:
+                self._method_cache[cache_key] = (None, None)
                 return None, None
             for m in cf.methods:
                 if cf.utf8(m.name_index) == name \
                         and cf.utf8(m.descriptor_index) == desc:
-                    # an abstract/native declaration found on the way up is
-                    # not the method to run — keep looking for the concrete
-                    # implementation (invokeinterface on a stand-in receiver
-                    # starts at the interface itself)
                     ci = BC.method_code(cf, m, decode_insns=False)
                     if ci is None or not ci.code:
                         continue
+                    self._method_cache[cache_key] = (cf, m)
                     return cf, m
             sup = self.universe.super_of(current)
             if sup is None or sup == "java/lang/Object":
-                if name == "<init>" or name == "<clinit>":
-                    return None, None
-                # Object methods are modelled, never executed
+                self._method_cache[cache_key] = (None, None)
                 return None, None
             current = sup
+        self._method_cache[cache_key] = (None, None)
         return None, None
 
     def _call(self, cls: str, name: str, desc: str, receiver, args: list,
               *, exact: bool = False):
         if self.depth >= self.max_depth:
             raise Unsupported("call depth exhausted")
+        if not exact and isinstance(receiver, Obj) and receiver.cls \
+                and receiver.cls != "java/lang/Object" \
+                and (self.universe.known(receiver.cls)
+                     or receiver.cls.startswith("java/")):
+            cls = receiver.cls
         cf, member = self._find_method(cls, name, desc) if \
             self.universe.known(cls) else (None, None)
         if member is not None:
@@ -172,21 +306,55 @@ class Interp:
             if result.kind == "unsupported":
                 raise Unsupported(result.reason)
             raise Inconclusive(result.reason)
+        consts = self.universe.enum_constants(cls)
+        if consts is not None and receiver is None:
+            if name == "values" and desc == f"()[L{cls};":
+                objs = [self._enum_singleton(cls, c, i) for i, c in enumerate(consts)]
+                return Arr(cls, objs)
+            if name == "valueOf" and desc == f"(Ljava/lang/String;)L{cls};" and args:
+                target_name = args[0] if isinstance(args[0], str) else None
+                if target_name in consts:
+                    return self._enum_singleton(cls, target_name, consts.index(target_name))
+                if target_name is not None:
+                    raise JavaThrow("java/lang/IllegalArgumentException",
+                                    f"No enum constant {cls}.{target_name}")
+        if name == "getClass" and desc == "()Ljava/lang/Class;" \
+                and receiver is not None and not is_opaque(receiver):
+            if isinstance(receiver, Obj):
+                return Obj("java/lang/Class", {"name": receiver.cls})
+            if isinstance(receiver, str):
+                return Obj("java/lang/Class", {"name": "java/lang/String"})
+            if isinstance(receiver, Arr):
+                arr_name = (f"[{receiver.component}"
+                            if len(receiver.component) == 1
+                            else f"[L{receiver.component};")
+                return Obj("java/lang/Class", {"name": arr_name})
         handled, value = self.models.invoke(self, cls, name, desc,
                                             receiver, args)
         if handled:
             return value
+        if self.universe.known(cls):
+            cur = cls
+            seen_cur: set[str] = set()
+            while cur and cur not in seen_cur and self.universe.known(cur):
+                seen_cur.add(cur)
+                info = self.universe.type_info(cur)
+                cur = info[0] if info else None
+            if cur and cur.startswith(("java/", "javax/")):
+                handled, value = self.models.invoke(self, cur, name, desc,
+                                                    receiver, args)
+                if handled:
+                    return value
         return self.heap.opaque(f"call:{cls}.{name}{desc}")
 
     # -- the interpreter loop ------------------------------------------
 
     def _execute(self, cf: CF.ClassFile, member: CF.Member, receiver, args):
-        ci = BC.method_code(cf, member, decode_insns=False)
+        ci, order, pc_map = self.universe.decoded_code(cf, member)
         if ci is None:
             raise Unsupported("abstract or native method")
         if not ci.code:
             raise Unsupported("empty method body")
-        order = BC.decode(ci.code)
         desc = cf.utf8(member.descriptor_index)
         is_static = bool(member.access_flags & CF.ACC_STATIC)
         max_locals = ci.max_locals or (len(args) + (0 if is_static else 1) + 4)
@@ -220,20 +388,30 @@ class Interp:
                 return Outcome("return", value=value)
             try:
                 nxt = self._step(cf, ins, frame, order, index)
+                if nxt is None:
+                    raise Unsupported("fell off the end of the method")
             except JavaThrow as exc:
                 target = self._handler(cf, ci, ins.pc, exc.cls)
                 if target is None:
                     raise
                 frame.stack.clear()
                 frame.push(exc.obj)
-                index = index_of_pc(order, target)
+                idx_target = pc_map.get(target)
+                if idx_target is None:
+                    raise Unsupported(
+                        f"branch target {target} is not an instruction boundary"
+                    ) from None
+                index = idx_target
                 continue
             except Unsupported as exc:
                 # nested calls accumulate their pcs, so the reason names the
                 # whole failing path, not just the innermost opcode
                 raise Unsupported(f"pc {ins.pc} (0x{ins.op:02x}): {exc}") \
                     from None
-            index = index_of_pc(order, nxt)
+            idx_next = pc_map.get(nxt)
+            if idx_next is None:
+                raise Unsupported(f"branch target {nxt} is not an instruction boundary")
+            index = idx_next
 
     def _handler(self, cf: CF.ClassFile, ci, pc: int, exc_cls: str):
         for h in ci.handlers:
@@ -249,21 +427,34 @@ class Interp:
         return None
 
     def _is_subclass(self, sub: str, sup: str) -> bool:
-        if sub == sup or sup == "java/lang/Object" or sup == "java/lang/Throwable":
+        if sub == sup or sup == "java/lang/Object":
             return True
-        current = sub
-        for _ in range(32):
-            if current == sup:
-                return True
-            if not self.universe.known(current):
-                if current in _THROWABLE_PARENT:
-                    current = _THROWABLE_PARENT[current]
+        if sup == "java/lang/Throwable" and sub in _THROWABLE_PARENT:
+            return True
+        visited: set[str] = set()
+        queue: list[str] = [sub]
+        depth = 0
+        while queue and depth < 64:
+            depth += 1
+            next_q: list[str] = []
+            for current in queue:
+                if current == sup:
+                    return True
+                if current in visited:
                     continue
-                return False
-            nxt = self.universe.super_of(current)
-            if nxt is None:
-                return False
-            current = nxt
+                visited.add(current)
+                info = self.universe.type_info(current)
+                if info is not None:
+                    parent, ifaces = info
+                    if parent:
+                        next_q.append(parent)
+                    next_q.extend(ifaces)
+                    continue
+                if current in _THROWABLE_PARENT:
+                    next_q.append(_THROWABLE_PARENT[current])
+                if current in _JDK_TYPE_PARENTS:
+                    next_q.extend(_JDK_TYPE_PARENTS[current])
+            queue = next_q
         return False
 
     # -- one instruction -------------------------------------------------
@@ -433,7 +624,13 @@ class Interp:
             cls, msg = getattr(obj, "throwable", (obj.cls, ""))
             raise JavaThrow(cls, msg, obj)
         if op == 0xC0:                                   # checkcast
-            obj = f.pop(); f.push(obj); return nxt
+            obj = f.pop()
+            if isinstance(obj, str):
+                target_cls, = self._class(cf, ins.arg)
+                if not self._instanceof(obj, target_cls):
+                    raise JavaThrow("java/lang/ClassCastException",
+                                    f"java/lang/String cannot be cast to {target_cls}")
+            f.push(obj); return nxt
         if op == 0xC1:                                   # instanceof
             obj = f.pop()
             cls, = self._class(cf, ins.arg)
@@ -459,7 +656,7 @@ class Interp:
     @staticmethod
     def _next(order, index):
         if index + 1 >= len(order):
-            raise Unsupported("fell off the end of the method")
+            return None
         return order[index + 1].pc
 
     def _branch(self, cf, ins, f, taken: bool, order=None, index: int = 0):
@@ -592,6 +789,12 @@ class Interp:
         name = cf.utf8(nt[1][0]); desc = cf.utf8(nt[1][1])
         args = _pop_args(desc, f)
         ret = desc.split(")", 1)[1]
+        rec_handled, rec_val = self._object_methods_site(
+            cf, entry[1][0], name, args)
+        if rec_handled:
+            if ret != "V":
+                f.push2(rec_val) if ret[0] in "JD" else f.push(rec_val)
+            return self._next(order, index)
         if ret == "Ljava/lang/String;":
             recipe = self._concat_recipe(cf, entry[1][0])
             if recipe is not None:
@@ -613,6 +816,180 @@ class Interp:
             else:
                 f.push(self.heap.opaque(f"indy:{name}{desc}"))
         return self._next(order, index)
+
+    def _object_methods_site(self, cf: CF.ClassFile, bsm_idx: int,
+                             name: str, args: list):
+        """Model java.lang.runtime.ObjectMethods.bootstrap for records."""
+        bsms = self._bsm(cf)
+        if not 0 <= bsm_idx < len(bsms):
+            return False, None
+        e = bsms[bsm_idx]
+        if e.owner != "java/lang/runtime/ObjectMethods" \
+                or e.name != "bootstrap":
+            return False, None
+        if len(e.args) < 2 or e.args[0][0] != "cls" or e.args[1][0] != "lit":
+            raise Unsupported("malformed ObjectMethods.bootstrap arguments")
+        rec_cls = e.args[0][1]
+        names_raw = e.args[1][1]
+        names = names_raw.split(";") if names_raw else []
+        getters = [v for k, v in e.args[2:] if k == "mh" and isinstance(v, dict)]
+        if len(getters) != len(names):
+            raise Unsupported("record component count mismatch in ObjectMethods")
+        if name == "toString" and args:
+            return True, self._record_tostring(rec_cls, names, getters, args[0])
+        if name == "equals" and len(args) >= 2:
+            return True, self._record_equals(rec_cls, getters, args[0], args[1])
+        if name == "hashCode" and args:
+            return True, self._record_hashcode(getters, args[0])
+        raise Unsupported(f"ObjectMethods.{name} is not modelled")
+
+    def _read_record_component(self, target: Obj, mh: dict):
+        kind = mh.get("kind", 0)
+        if kind == 1:                                     # REF_getField
+            fname = mh.get("name", "")
+            fdesc = mh.get("desc", "Ljava/lang/Object;")
+            return target.fields.get(fname, default_value(fdesc, self.heap))
+        if kind in (5, 7, 9):
+            return self._call(mh["owner"], mh["name"],
+                              mh.get("desc", "()Ljava/lang/Object;"),
+                              target, [])
+        raise Unsupported(f"record getter MethodHandle kind {kind} is not modelled")
+
+    def _record_component_op(self, obj: Obj, method: str, desc: str,
+                             args: list, op_label: str):
+        if self._find_method(obj.cls, method, desc)[1] is not None:
+            res = self._call(obj.cls, method, desc, obj, args)
+        else:
+            handled, res = self.models.invoke(
+                self, obj.cls, method, desc, obj, args)
+            if not handled:
+                if op_label == "equals" and self.universe.known(obj.cls):
+                    return 1 if obj is args[0] else 0
+                if op_label == "toString" and self.universe.known(obj.cls):
+                    return _append_text(obj)
+                raise Unsupported(
+                    f"record component {op_label} on {obj.cls}")
+        if isinstance(res, Opaque):
+            raise Unsupported(
+                f"record component {op_label} depends on {res.source}")
+        return res
+
+    def _record_tostring(self, rec_cls: str, names: list[str],
+                         getters: list[dict], rec) -> str:
+        self._check_obj(rec)
+        simple = rec_cls.rsplit("/", 1)[-1].rsplit("$", 1)[-1]
+        parts: list[str] = []
+        for cname, mh in zip(names, getters):
+            val = self._read_record_component(rec, mh)
+            if isinstance(val, Opaque):
+                raise Unsupported(
+                    f"record toString depends on an unmodelled call ({val.source})")
+            if isinstance(val, Obj):
+                txt = self._record_component_op(
+                    val, "toString", "()Ljava/lang/String;", [], "toString")
+                parts.append(f"{cname}={_append_text(txt)}")
+            else:
+                parts.append(f"{cname}={_append_text(val)}")
+        return self.heap.intern(f"{simple}[{', '.join(parts)}]")
+
+    def _record_equals(self, rec_cls: str, getters: list[dict],
+                       rec, other) -> int:
+        self._check_obj(rec)
+        if isinstance(other, Opaque):
+            raise Unsupported(
+                f"record equals depends on an unmodelled call ({other.source})")
+        if rec is other:
+            return 1
+        if not isinstance(other, Obj) or other.cls != rec_cls:
+            return 0
+        for mh in getters:
+            v1 = self._read_record_component(rec, mh)
+            v2 = self._read_record_component(other, mh)
+            if v1 is v2:
+                if isinstance(v1, float) and math.isnan(v1):
+                    continue
+                continue
+            if isinstance(v1, Opaque) or isinstance(v2, Opaque):
+                src = v1.source if isinstance(v1, Opaque) else v2.source
+                raise Unsupported(
+                    f"record equals depends on an unmodelled call ({src})")
+            fdesc = mh.get("desc", "")
+            if fdesc in ("F", "D") or isinstance(v1, float) or isinstance(v2, float):
+                a, b = float(v1), float(v2)
+                if math.isnan(a) and math.isnan(b):
+                    continue
+                if math.isnan(a) or math.isnan(b):
+                    return 0
+                if a == 0.0 and b == 0.0 \
+                        and math.copysign(1.0, a) != math.copysign(1.0, b):
+                    return 0
+                if a != b:
+                    return 0
+                continue
+            if fdesc == "Z":
+                if bool(v1) != bool(v2):
+                    return 0
+                continue
+            if isinstance(v1, (int, bool)) and isinstance(v2, (int, bool)):
+                if int(v1) != int(v2):
+                    return 0
+                continue
+            if v1 is None or v2 is None:
+                return 0
+            if isinstance(v1, str) and isinstance(v2, str):
+                if v1 != v2:
+                    return 0
+                continue
+            if isinstance(v1, Obj) and isinstance(v2, Obj):
+                eq = self._record_component_op(
+                    v1, "equals", "(Ljava/lang/Object;)Z", [v2], "equals")
+                if not eq:
+                    return 0
+                continue
+            return 0
+        return 1
+
+    def _record_hashcode(self, getters: list[dict], rec) -> int:
+        self._check_obj(rec)
+        h = 0
+        for mh in getters:
+            val = self._read_record_component(rec, mh)
+            if isinstance(val, Opaque):
+                raise Unsupported(
+                    f"record hashCode depends on an unmodelled call ({val.source})")
+            fdesc = mh.get("desc", "")
+            if val is None:
+                vh = 0
+            elif fdesc == "Z":
+                vh = 1231 if val else 1237
+            elif isinstance(val, int) and not isinstance(val, bool):
+                if fdesc == "J":
+                    bits = val & 0xFFFFFFFFFFFFFFFF
+                    vh = i32(bits ^ (bits >> 32))
+                else:
+                    vh = i32(val)
+            elif isinstance(val, float) or fdesc in ("F", "D"):
+                fv = float(val)
+                if fdesc == "F":
+                    bits = struct.unpack(">i", struct.pack(">f", fv))[0]
+                    vh = i32(bits)
+                else:
+                    bits = struct.unpack(">Q", struct.pack(">d", fv))[0]
+                    vh = i32(bits ^ (bits >> 32))
+            elif isinstance(val, str):
+                sh = 0
+                for ch in val:
+                    sh = i32(31 * sh + ord(ch))
+                vh = sh
+            elif isinstance(val, Obj):
+                hv = self._record_component_op(
+                    val, "hashCode", "()I", [], "hashCode")
+                vh = i32(as_int(hv))
+            else:
+                raise Unsupported(
+                    f"record component hashCode on {type(val).__name__}")
+            h = i32(31 * h + vh)
+        return h
 
     def _bsm(self, cf: CF.ClassFile):
         """Parsed BootstrapMethods of one class, cached per ClassFile."""
@@ -737,7 +1114,75 @@ class Interp:
         entry = cf.cp[idx]
         return (cf.utf8(entry[1][0]),)
 
+    def _enum_singleton(self, cls: str, name: str, ordinal: int) -> Obj:
+        """Canonical singleton Obj for a read-only --cp enum constant."""
+        key = (cls, name)
+        existing = self.heap.statics.get(key)
+        if isinstance(existing, Obj) and "_enum_name" in existing.fields:
+            return existing
+        obj = Obj(cls, {"_enum_name": name, "_enum_ordinal": ordinal})
+        self.heap.statics[key] = obj
+        return obj
+
     def _static_default(self, cls: str, name: str, desc: str):
+        consts = self.universe.enum_constants(cls)
+        if consts is not None and desc == f"L{cls};" and name in consts:
+            return self._enum_singleton(cls, name, consts.index(name))
+        if cls == "java/lang/Boolean":
+            if name == "TRUE":
+                return Obj("java/lang/Boolean", {"value": 1})
+            if name == "FALSE":
+                return Obj("java/lang/Boolean", {"value": 0})
+        if cls == "java/lang/Integer":
+            if name == "MAX_VALUE":
+                return 0x7FFFFFFF
+            if name == "MIN_VALUE":
+                return -0x80000000
+            if name == "SIZE":
+                return 32
+            if name == "BYTES":
+                return 4
+        if cls == "java/lang/Long":
+            if name == "MAX_VALUE":
+                return 0x7FFFFFFFFFFFFFFF
+            if name == "MIN_VALUE":
+                return -0x8000000000000000
+            if name == "SIZE":
+                return 64
+            if name == "BYTES":
+                return 8
+        if cls == "java/lang/Math":
+            if name == "PI":
+                return math.pi
+            if name == "E":
+                return math.e
+        if cls == "java/util/Collections":
+            if name == "EMPTY_LIST":
+                return Obj("java/util/ArrayList", {"items": []})
+            if name == "EMPTY_SET":
+                return Obj("java/util/LinkedHashSet", {"items": []})
+            if name == "EMPTY_MAP":
+                return Obj("java/util/HashMap", {"entries": {}})
+        if cls == "java/nio/charset/StandardCharsets":
+            cs_map = {
+                "UTF_8": "UTF-8",
+                "US_ASCII": "US-ASCII",
+                "ISO_8859_1": "ISO-8859-1",
+                "UTF_16": "UTF-16",
+                "UTF_16BE": "UTF-16BE",
+                "UTF_16LE": "UTF-16LE",
+            }
+            if name in cs_map:
+                return Obj("java/nio/charset/Charset", {"name": cs_map[name]})
+        if cls == "java/time/ZoneOffset":
+            if name == "UTC":
+                return Obj("java/time/ZoneOffset", {"seconds": 0, "id": "Z"})
+            if name == "MIN":
+                return Obj("java/time/ZoneOffset", {"seconds": -64800, "id": "-18:00"})
+            if name == "MAX":
+                return Obj("java/time/ZoneOffset", {"seconds": 64800, "id": "+18:00"})
+        if cls == "java/time/Instant" and name == "EPOCH":
+            return Obj("java/time/Instant", {"epochSecond": 0, "nano": 0})
         # a static the class never wrote is null (or 0 for primitives); inventing
         # an array here is how "expected an int, got Arr" happens
         if desc.startswith("L") or desc.startswith("["):
@@ -776,14 +1221,15 @@ class Interp:
             return 0
         if cls == "java/lang/Object":
             return 1
-        if isinstance(obj, str) and cls == "java/lang/String":
-            return 1
+        if isinstance(obj, str):
+            return 1 if self._is_subclass("java/lang/String", cls) else 0
         if isinstance(obj, Obj):
             if obj.cls == cls:
                 return 1
-            if self.universe.known(obj.cls):
-                return 1 if self._is_subclass(obj.cls, cls) else 0
-            if cls.startswith("java/util/") and obj.cls.startswith("java/util/"):
+            if self._is_subclass(obj.cls, cls):
+                return 1
+            if cls.startswith("java/util/") and obj.cls.startswith("java/util/") \
+                    and obj.cls not in _JDK_TYPE_PARENTS:
                 return 1
         return 0
 
@@ -832,6 +1278,26 @@ _THROWABLE_PARENT = {
     "java/lang/ReflectiveOperationException": "java/lang/Exception",
     "java/lang/ClassNotFoundException":
         "java/lang/ReflectiveOperationException",
+}
+
+_JDK_TYPE_PARENTS: dict[str, tuple[str, ...]] = {
+    "java/lang/String": ("java/lang/Object", "java/lang/CharSequence", "java/lang/Comparable"),
+    "java/lang/StringBuilder": ("java/lang/Object", "java/lang/CharSequence"),
+    "java/lang/StringBuffer": ("java/lang/Object", "java/lang/CharSequence"),
+    "java/util/ArrayList": ("java/lang/Object", "java/util/List", "java/util/Collection", "java/lang/Iterable"),
+    "java/util/LinkedList": ("java/lang/Object", "java/util/List", "java/util/Deque", "java/util/Queue", "java/util/Collection", "java/lang/Iterable"),
+    "java/util/List": ("java/util/Collection", "java/lang/Iterable"),
+    "java/util/LinkedHashSet": ("java/util/HashSet", "java/util/Set", "java/util/Collection", "java/lang/Iterable"),
+    "java/util/HashSet": ("java/lang/Object", "java/util/Set", "java/util/Collection", "java/lang/Iterable"),
+    "java/util/TreeSet": ("java/lang/Object", "java/util/Set", "java/util/Collection", "java/lang/Iterable"),
+    "java/util/Set": ("java/util/Collection", "java/lang/Iterable"),
+    "java/util/ArrayDeque": ("java/lang/Object", "java/util/Deque", "java/util/Queue", "java/util/Collection", "java/lang/Iterable"),
+    "java/util/Deque": ("java/util/Queue", "java/util/Collection", "java/lang/Iterable"),
+    "java/util/Queue": ("java/util/Collection", "java/lang/Iterable"),
+    "java/util/Collection": ("java/lang/Iterable",),
+    "java/util/HashMap": ("java/lang/Object", "java/util/Map"),
+    "java/util/LinkedHashMap": ("java/util/HashMap", "java/util/Map"),
+    "java/util/TreeMap": ("java/lang/Object", "java/util/Map"),
 }
 
 
@@ -1029,7 +1495,8 @@ def _pop_args(desc: str, f: Frame) -> list:
     return out
 
 
-def _param_descs(desc: str) -> list[str]:
+@functools.lru_cache(maxsize=4096)
+def _param_descs(desc: str) -> tuple[str, ...]:
     body = desc[1:desc.index(")")]
     out: list[str] = []
     i = 0
@@ -1042,7 +1509,7 @@ def _param_descs(desc: str) -> list[str]:
         else:
             i += 1
         out.append(body[start:i])
-    return out
+    return tuple(out)
 
 
 def index_of_pc(order: list[BC.Insn], pc: int) -> int:

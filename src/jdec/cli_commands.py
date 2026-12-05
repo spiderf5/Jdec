@@ -7,9 +7,12 @@ Kept separate from the parser schema (cli_args) and the process entry point
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -25,6 +28,8 @@ from . import native_scan as NS
 from . import pool as PL
 from . import scorecard as SC
 from . import strings as ST
+from . import toolchain as TC
+from ._version import __version__
 from .cli_args import DEFAULT_ENGINES_DIR
 from .decompile import EngineUnavailable, decompile, decompile_exit_code, write_report
 from .probe import profile_jar
@@ -402,7 +407,8 @@ def cmd_behave(args: argparse.Namespace) -> int:
                   "there is nothing to execute")
             return 2
         interp_rep = ID.compare_rows(orig, rewritten, rows,
-                                     trials=args.trials)
+                                     trials=args.trials,
+                                     classpath=args.cp or ())
         print(interp_rep.summary())
         diffs += [d.describe() for d in interp_rep.diff]
         cov_i = CS.coverage(rows, ID.outcomes(interp_rep))
@@ -578,6 +584,206 @@ def cmd_engines(args: argparse.Namespace) -> int:
     # A failed fetch / download is not a success either, even if an older jar
     # happens to still be present and available().
     return 1 if (missing or unavailable or ghidra_failed) else 0
+
+
+def _probe_tool_version(exe: str | None, flag: str = "-version") -> str | None:
+    """Run ``exe <flag>`` with a short timeout and return its first text line."""
+    if not exe:
+        return None
+    try:
+        res = subprocess.run(
+            [exe, flag],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        out = (res.stdout or "") + "\n" + (res.stderr or "")
+        for line in out.splitlines():
+            line = line.strip()
+            if line:
+                return line[:120]
+    except Exception:
+        return None
+    return None
+
+
+def _find_javap(java_exe: str | None, javac_exe: str | None) -> str | None:
+    """Locate ``javap`` next to JAVA_HOME / java / javac or on PATH."""
+    suffix = ".exe" if os.name == "nt" else ""
+    candidates: list[Path] = []
+    jh = os.environ.get("JAVA_HOME")
+    if jh:
+        candidates.append(Path(jh) / "bin" / f"javap{suffix}")
+    for sibling in (javac_exe, java_exe):
+        if sibling:
+            candidates.append(Path(sibling).with_name(f"javap{suffix}"))
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("javap")
+
+
+def _dir_writable(path: Path) -> bool:
+    """Check write access on *path* or its nearest existing ancestor."""
+    cur = path
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+    return os.access(cur, os.W_OK)
+
+
+def collect_doctor_report(
+    engines_dir: Path | None = None,
+    verify_engines: bool = False,
+) -> dict:
+    """Inspect Python runtime, JDK, decompilers, Ghidra, and cache health."""
+    from . import config as CFG
+
+    resolved_dir = Path(engines_dir) if engines_dir is not None else Path(DEFAULT_ENGINES_DIR)
+    pkg_root = Path(__file__).resolve().parents[2]
+    is_frozen = bool(getattr(sys, "frozen", False))
+    is_source = not is_frozen and (
+        (pkg_root / "jdec.py").is_file() or (pkg_root / ".git").is_dir()
+    )
+    install_mode = "desktop" if is_frozen else ("source" if is_source else "installed")
+
+    java_home = os.environ.get("JAVA_HOME") or None
+    java_exe = EN.find_java()
+    javac_exe = EN.find_javac()
+    javap_exe = _find_javap(java_exe, javac_exe)
+    bundled_jdk = CFG.bundled_jdk_dir()
+
+    engines_status: dict[str, dict] = {}
+    for key, eng in EN.ENGINES.items():
+        avail = eng.available(resolved_dir)
+        entry: dict[str, object] = {
+            "label": eng.label,
+            "available": avail,
+            "jars": {j: (resolved_dir / j).is_file() for j in eng.jars},
+        }
+        if key == "procyon":
+            entry["bridge_class"] = (resolved_dir / "bridge" / "ProcyonBridge.class").is_file()
+        engines_status[key] = entry
+
+    bundle = EN.verify_bundle(resolved_dir) if verify_engines else None
+
+    ghidra_path = GE.find_ghidra(engines_dir=resolved_dir)
+    frida_cli = shutil.which("frida")
+    frida_py = importlib.util.find_spec("frida") is not None
+    node_cli = shutil.which("node")
+
+    avail_engines = [k for k, info in engines_status.items() if info["available"]]
+    bundle_ok = True if bundle is None else bool(bundle.get("ok"))
+
+    if not java_exe or not avail_engines:
+        status = "error"
+        exit_code = 2
+    elif (not bundle_ok or not javac_exe or not javap_exe
+          or len(avail_engines) < len(EN.ENGINES)):
+        status = "degraded"
+        exit_code = 1
+    else:
+        status = "ready"
+        exit_code = 0
+
+    hints: list[str] = []
+    if not java_exe:
+        hints.append("Set JAVA_HOME to a JDK or add java to PATH.")
+    elif not javac_exe or not javap_exe:
+        hints.append("Install a full JDK (not just a JRE) so javac and javap are available.")
+    if not avail_engines:
+        hints.append(f"Run 'jdec engines' (or 'jdec engines --offline --from-dir <bundle>') "
+                     f"to populate {resolved_dir}.")
+    elif len(avail_engines) < len(EN.ENGINES):
+        missing_names = [k for k in EN.ENGINES if k not in avail_engines]
+        hints.append(f"Run 'jdec engines' to restore missing engine(s): {', '.join(missing_names)}.")
+    if bundle is not None and not bundle_ok:
+        hints.append(f"Engine bundle integrity check failed in {resolved_dir}; re-run 'jdec engines'.")
+    if not ghidra_path:
+        hints.append("Optional: run 'jdec engines --with-ghidra' or set GHIDRA_HOME for native decompilation.")
+
+    return {
+        "version": __version__,
+        "status": status,
+        "exit_code": exit_code,
+        "python": {
+            "version": sys.version.split()[0],
+            "executable": sys.executable,
+            "platform": sys.platform,
+            "install_mode": install_mode,
+        },
+        "jdk": {
+            "java_home": java_home,
+            "java_home_exists": bool(java_home and Path(java_home).is_dir()),
+            "bundled_jdk": str(bundled_jdk) if bundled_jdk else None,
+            "java": java_exe,
+            "java_version": _probe_tool_version(java_exe, "-version"),
+            "javac": javac_exe,
+            "javac_version": _probe_tool_version(javac_exe, "-version"),
+            "javap": javap_exe,
+        },
+        "engines_dir": {
+            "path": str(resolved_dir),
+            "default": str(TC.default_engines_dir()),
+            "exists": resolved_dir.exists(),
+            "writable": _dir_writable(resolved_dir),
+        },
+        "engines": engines_status,
+        "bundle": bundle,
+        "optional": {
+            "ghidra": str(ghidra_path) if ghidra_path else None,
+            "frida": frida_cli or ("python-module" if frida_py else None),
+            "node": node_cli,
+        },
+        "hints": hints,
+    }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Inspect Python runtime, JDK, decompilers, Ghidra, and cache health."""
+    engines_dir = Path(getattr(args, "engines_dir", DEFAULT_ENGINES_DIR))
+    payload = collect_doctor_report(
+        engines_dir=engines_dir,
+        verify_engines=getattr(args, "verify_engines", False),
+    )
+    exit_code = int(payload["exit_code"])
+    report_path = getattr(args, "json", None)
+    if report_path == "-":
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return exit_code
+
+    jdk = payload["jdk"]
+    ed = payload["engines_dir"]
+    opt = payload["optional"]
+    print(f"jdec {__version__} doctor [{payload['status']}]")
+    print(f"  python     : {payload['python']['version']} ({payload['python']['install_mode']})")
+    print(f"  java       : {jdk['java'] or 'MISSING'}"
+          + (f" ({jdk['java_version']})" if jdk["java_version"] else ""))
+    print(f"  javac      : {jdk['javac'] or 'MISSING'}")
+    print(f"  javap      : {jdk['javap'] or 'MISSING'}")
+    print(f"  engines dir: {ed['path']} "
+          f"({'exists' if ed['exists'] else 'missing'}, "
+          f"{'writable' if ed['writable'] else 'read-only'})")
+    for key, info in payload["engines"].items():
+        state = "available" if info["available"] else "MISSING"
+        extra = ""
+        if key == "procyon" and not info.get("bridge_class"):
+            extra = " (ProcyonBridge.class missing)"
+        print(f"    {str(info['label']):<22} {state}{extra}")
+    if payload["bundle"] is not None:
+        print(f"  bundle sha1: {'OK' if payload['bundle'].get('ok') else 'INVALID'}")
+    print(f"  ghidra     : {opt['ghidra'] or 'missing (optional)'}")
+    print(f"  frida/node : frida={opt['frida'] or 'no'}, node={opt['node'] or 'no'}")
+    for h in payload["hints"]:
+        print(f"  hint       : {h}")
+
+    if report_path:
+        _write_json_report(report_path, payload)
+    return exit_code
 
 
 def _resolve_input(path: Path) -> tuple[Path, Path | None]:
@@ -1057,13 +1263,37 @@ def cmd_scorecard(args: argparse.Namespace) -> int:
 
 
 def cmd_web(args: argparse.Namespace) -> int:
-    from . import web
-    p = Path(args.input)
-    if not p.exists():
-        print(f"no such file or directory: {p}")
-        return 2
+    from . import desktop, web
+    p: Path | None = None
+    if getattr(args, "input", None):
+        p = Path(args.input)
+        if not p.exists():
+            print(f"no such file or directory: {p}")
+            return 2
+    if getattr(args, "app", False):
+        return desktop.launch_desktop(
+            target=p,
+            port=args.port,
+            open_browser=not args.no_browser,
+        )
     web.start_server(p, port=args.port, open_browser=not args.no_browser)
     return 0
+
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    from . import desktop
+    p: Path | None = None
+    if getattr(args, "input", None):
+        p = Path(args.input)
+        if not p.exists():
+            print(f"no such file or directory: {p}")
+            return 2
+    return desktop.launch_desktop(
+        target=p,
+        port=args.port,
+        open_browser=not args.no_browser,
+        force_browser=getattr(args, "browser", False),
+    )
 
 
 def cmd_rename(args: argparse.Namespace) -> int:

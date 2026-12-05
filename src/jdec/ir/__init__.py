@@ -34,14 +34,14 @@ Measured 2026-10-30 on HMCL (3693 classes / 29,208 methods): frames recomputed
 for every method, 0 untypable, 0 classes rejected by `-Xverify:all`. That is the
 proof this layer works.
 
-What it is not yet used for: deflat's rewritten methods. There the JVM still asks
-for frames at offsets the analysis never reaches (dead padding at the end of a
-protected range), so `deflat --recompute-frames` is opt-in and the default keeps
-the original table.
+In `deflat`, the default instruction-level constant-folding / opaque-predicate
+simplification passes skip spans entered by branches or exception handlers and
+recompute `StackMapTable` via `ir.frames` where needed; `--keep-frames` opts
+out back to keeping original frames.
 
 What belongs here next:
 
-    assemble.py  insert/delete/replace instructions + re-layout
+    assemble.py  edit instructions and update offsets/frames/handlers/attributes
 
 `bytecode.encode` already does the re-layout half of that; it takes an explicit
 `pc_map` for exactly this reason.

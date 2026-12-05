@@ -309,3 +309,333 @@ def test_web_class_tags() -> None:
           tags.get("a/NoRel", {}).get("status") == "failed")
     check("empty report has no tags", WB._class_tags({}) == {})
 
+
+def test_web_package_dot_java_and_on_demand_match() -> None:
+    """/api/tree preserves '.java' in package segments and on-demand prefers exact match."""
+    print("web: /api/tree stem slicing and on-demand exact class lookup")
+    import threading
+    import urllib.request
+    import zipfile
+    from unittest.mock import patch
+    from jdec import engines as EN
+    from jdec import web as WB
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # Package segment literally ending in '.java' must not be corrupted
+        sample = root / "src" / "com" / "dot.java" / "Sample.java"
+        sample.parent.mkdir(parents=True)
+        sample.write_text("package com.dot.java;\npublic class Sample {}\n", encoding="utf-8")
+
+        # Input jar with a decoy class before the exact package match
+        jar = root / "app.jar"
+        with zipfile.ZipFile(jar, "w") as z:
+            z.writestr("decoy/Target.class", b"\xca\xfe\xba\xbeDECOY")
+            z.writestr("real/Target.class", b"\xca\xfe\xba\xbeEXACT")
+        (root / "report.json").write_text(
+            json.dumps({"input": jar.name, "classes": {}}), encoding="utf-8")
+
+        handler = lambda *a, **k: WB.WorkbenchHandler(*a, work_dir=root, **k)
+        server = WB.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tree", timeout=20) as res:
+                tree = json.loads(res.read().decode("utf-8"))
+            check("/api/tree only trims trailing .java",
+                  "com/dot.java/Sample" in tree.get("classes", []),
+                  str(tree.get("classes")))
+        finally:
+            server.shutdown()
+
+        seen_bytes: list[bytes] = []
+
+        def fake_run(eng, engines_dir, input_path, out_dir, **kw):
+            cls_file = Path(input_path) / "real" / "Target.class"
+            if cls_file.is_file():
+                seen_bytes.append(cls_file.read_bytes())
+            dest = Path(out_dir) / "real" / "Target.java"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("package real;\npublic class Target {}\n", encoding="utf-8")
+            return EN.RunResult("cfr", "default", True, {"real/Target.java": dest})
+
+        with patch.object(EN.Engine, "available", return_value=True), \
+             patch.object(EN, "run_engine", side_effect=fake_run):
+            got = WB._get_source_for_engine(root, "real/Target", "cfr")
+        check("on-demand decompile picks exact package class over decoy",
+              seen_bytes == [b"\xca\xfe\xba\xbeEXACT"], str(seen_bytes))
+        check("on-demand decompile returns produced source",
+              "public class Target" in got, got[:120])
+
+
+def test_web_jar_mode_and_ui_fixes() -> None:
+    """Live .jar workbench resolves cache/engines/export cleanly and escapes modal/tags."""
+    print("web: live .jar source/export handling and UI modal/XSS fixes")
+    import os
+    import shutil
+    import threading
+    import urllib.request
+    from unittest.mock import patch
+    from jdec import engines as EN
+    from jdec import web as WB
+
+    with tempfile.TemporaryDirectory() as td:
+        work_root = Path(td)
+        jar_copy = work_root / "app.jar"
+        shutil.copy2(SAMPLE, jar_copy)
+
+        cache_root = WB._web_cache_root(jar_copy)
+        check(".jar web cache root stays beside archive, not inside it",
+              cache_root == work_root / ".jdec_cache_app", str(cache_root))
+
+        custom_eng = work_root / "custom_engines"
+        custom_eng.mkdir()
+        with patch.dict(os.environ, {"JDEC_ENGINES_DIR": str(custom_eng)}):
+            check("_resolve_engines_dir honors JDEC_ENGINES_DIR",
+                  WB._resolve_engines_dir(jar_copy) == custom_eng)
+
+        handler = lambda *a, **k: WB.WorkbenchHandler(*a, work_dir=jar_copy, **k)
+        server = WB.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            with urllib.request.urlopen(base + "/", timeout=20) as res:
+                html_body = res.read().decode("utf-8")
+            check("modal close buttons render &times; instead of ?",
+                  'id="btn-llm-close">&times;</button>' in html_body
+                  and 'id="btn-help-close">&times;</button>' in html_body)
+            check("palette tags escape tag.status",
+                  "esc(tag.status)" in html_body)
+            check("llm modal closes on backdrop click",
+                  '$("llm-modal").addEventListener("click"' in html_body)
+
+            with urllib.request.urlopen(base + "/api/tree", timeout=20) as res:
+                tree = json.loads(res.read().decode("utf-8"))
+            target_cls = next(c for c in tree["classes"] if c.endswith("/Showcase"))
+
+            def fake_run(eng, engines_dir, input_path, out_dir, **kw):
+                dest = Path(out_dir) / (target_cls + ".java")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text("package demo;\npublic class Showcase { int ok = 1; }\n",
+                                encoding="utf-8")
+                return EN.RunResult(eng.key, "default", True, {target_cls + ".java": dest})
+
+            with patch.object(EN.Engine, "available", autospec=True,
+                              side_effect=lambda self, d: self.key == "cfr"), \
+                 patch.object(EN, "run_engine", side_effect=fake_run):
+                with urllib.request.urlopen(
+                    base + "/api/source?class=" + urllib.parse.quote(target_cls), timeout=20
+                ) as res:
+                    src_text = res.read().decode("utf-8")
+            check("/api/source decompiles on demand when serving a .jar directly",
+                  "public class Showcase" in src_text, src_text[:120])
+
+            req = urllib.request.Request(base + "/api/export_project", data=b"{}", method="POST")
+            with patch.object(EN.Engine, "available", return_value=False), \
+                 urllib.request.urlopen(req, timeout=30) as res:
+                exp_res = json.loads(res.read().decode("utf-8"))
+            check("/api/export_project exports beside .jar without failing",
+                  exp_res.get("ok") is True and Path(exp_res.get("project_dir", "")).is_dir(),
+                  str(exp_res))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_desktop_session_settings_tasks_and_diagnostics() -> None:
+    """Desktop hub session, cross-site guards, upload/open, task runner, settings, bundled JDK."""
+    print("desktop: session hub, upload, task runner, settings, diagnostics zip, bundled JDK")
+    import os
+    import time
+    import threading
+    import urllib.error
+    import urllib.request
+    import zipfile
+    from unittest.mock import patch
+    from jdec import cli_args as CA
+    from jdec import config as CFG
+    from jdec import engines as EN
+    from jdec import web as WB
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        fake_home = root / "jdec_home"
+        fake_jdk_bin = root / "fake_desktop" / "runtime" / "jdk" / "bin"
+        fake_jdk_bin.mkdir(parents=True)
+        suffix = ".exe" if os.name == "nt" else ""
+        (fake_jdk_bin / f"java{suffix}").write_bytes(b"")
+        (fake_jdk_bin / f"javac{suffix}").write_bytes(b"")
+
+        with patch.dict(os.environ, {"JDEC_HOME": str(fake_home)}), \
+             patch.object(CFG, "bundled_jdk_dir", return_value=fake_jdk_bin.parent):
+            with patch.dict(os.environ, {"JAVA_HOME": ""}):
+                check("EN.find_java finds bundled runtime/jdk when JAVA_HOME is empty",
+                      EN.find_java() == str(fake_jdk_bin / f"java{suffix}"),
+                      str(EN.find_java()))
+
+            # CLI parser supports bare `jdec web`, `jdec web --app`, and `jdec gui`
+            p_web = CA.build_parser().parse_args(["web", "--app"])
+            p_gui = CA.build_parser().parse_args(["gui", str(SAMPLE)])
+            check("jdec web allows no-arg launch with --app",
+                  p_web.input is None and p_web.app is True)
+            check("jdec gui parses optional target", Path(p_gui.input) == SAMPLE)
+
+            server, session, base = WB.start_session_server(work_dir=None, port=0)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Empty welcome session
+                with urllib.request.urlopen(base + "/api/session", timeout=15) as res:
+                    sess = json.loads(res.read().decode("utf-8"))
+                check("initial session without target reports mode=empty",
+                      sess.get("has_target") is False and sess.get("mode") == "empty", str(sess))
+
+                with urllib.request.urlopen(base + "/api/tree", timeout=15) as res:
+                    empty_tree = json.loads(res.read().decode("utf-8"))
+                check("/api/tree in empty mode returns clean empty classes",
+                      empty_tree.get("classes") == [] and empty_tree.get("mode") == "empty")
+
+                # 2. Cross-site defense blocks mutating / sensitive desktop routes
+                for route in ("/api/pick?mode=file", "/api/diagnostics/export"):
+                    req = urllib.request.Request(
+                        base + route, headers={"Sec-Fetch-Site": "cross-site"}
+                    )
+                    code = 0
+                    try:
+                        urllib.request.urlopen(req, timeout=10)
+                    except urllib.error.HTTPError as exc:
+                        code = exc.code
+                    check(f"cross-site GET refused on {route}", code == 403, f"code={code}")
+
+                # 3. Settings persist & read cleanly
+                s_req = urllib.request.Request(
+                    base + "/api/settings",
+                    data=json.dumps({"jobs": 3, "memory": "4g"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(s_req, timeout=15) as res:
+                    s_res = json.loads(res.read().decode("utf-8"))
+                check("POST /api/settings persists settings",
+                      s_res.get("ok") is True and s_res["settings"]["jobs"] == 3)
+
+                # 4. Upload JAR dynamically switches session target
+                up_req = urllib.request.Request(
+                    base + "/api/upload_jar",
+                    data=SAMPLE.read_bytes(),
+                    headers={"X-Filename": "sample_drop.jar"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(up_req, timeout=20) as res:
+                    up_res = json.loads(res.read().decode("utf-8"))
+                check("POST /api/upload_jar accepts archive and activates session target",
+                      up_res.get("ok") is True and Path(up_res["path"]).is_file(), str(up_res))
+
+                with urllib.request.urlopen(base + "/api/tree", timeout=15) as res:
+                    tree = json.loads(res.read().decode("utf-8"))
+                check("/api/tree reflects uploaded JAR immediately",
+                      any(c.endswith("/Showcase") for c in tree.get("classes", [])))
+
+                # 5. Task runner executes `probe` and streams log cleanly
+                t_req = urllib.request.Request(
+                    base + "/api/task/start",
+                    data=json.dumps({"kind": "probe"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(t_req, timeout=15) as res:
+                    t_res = json.loads(res.read().decode("utf-8"))
+                check("POST /api/task/start launches task", t_res.get("ok") is True)
+
+                snap = {}
+                for _ in range(40):
+                    with urllib.request.urlopen(base + "/api/task/status?offset=0", timeout=15) as res:
+                        snap = json.loads(res.read().decode("utf-8"))
+                    if snap.get("status") != "running":
+                        break
+                    time.sleep(0.1)
+                check("probe task finishes cleanly with stdout log",
+                      snap.get("status") == "done" and snap.get("exit_code") == 0
+                      and any("sample_drop.jar" in line for line in snap.get("log_lines", [])),
+                      str(snap))
+
+                flow_jar = SAMPLE.with_name("flow.jar")
+                if flow_jar.is_file():
+                    from jdec import decompile as DC
+                    cfr_ready = EN.ENGINES["cfr"].available(CA.DEFAULT_ENGINES_DIR)
+                    kinds_to_check = ("ircheck", "verify", "decompile") if cfr_ready else ("ircheck", "verify")
+                    for kind_name in kinds_to_check:
+                        payload = {"kind": kind_name, "target": str(flow_jar)}
+                        if kind_name == "decompile":
+                            payload["output"] = str(root / "web_dec_out")
+                        kt_req = urllib.request.Request(
+                            base + "/api/task/start",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(kt_req, timeout=15) as res:
+                            assert json.loads(res.read().decode("utf-8"))["ok"]
+                        kt_snap = {}
+                        for _ in range(80):
+                            with urllib.request.urlopen(base + "/api/task/status?offset=0", timeout=15) as res:
+                                kt_snap = json.loads(res.read().decode("utf-8"))
+                            if kt_snap.get("status") != "running":
+                                break
+                            time.sleep(0.1)
+                        check(f"{kind_name} task completes cleanly on flow.jar",
+                              kt_snap.get("status") == "done" and kt_snap.get("exit_code") == 0,
+                              str(kt_snap))
+                    _ = DC
+
+                # 5b. Global search API: JAR string literals + workspace source + error checks + no GET /api/shutdown
+                with urllib.request.urlopen(base + "/api/search?q=class", timeout=15) as res:
+                    js_data = json.loads(res.read().decode("utf-8"))
+                check("GET /api/search scans workspace or jar cleanly",
+                      js_data.get("ok") is True and len(js_data.get("matches", [])) >= 1,
+                      str(js_data))
+
+                try:
+                    urllib.request.urlopen(base + "/api/search?q=[unclosed&regex=1", timeout=10)
+                    bad_rx_code = 200
+                except urllib.error.HTTPError as exc:
+                    bad_rx_code = exc.code
+                check("GET /api/search rejects invalid regex with HTTP 400",
+                      bad_rx_code == 400, f"code={bad_rx_code}")
+
+                try:
+                    urllib.request.urlopen(base + "/api/shutdown", timeout=10)
+                    get_sd_code = 200
+                except urllib.error.HTTPError as exc:
+                    get_sd_code = exc.code
+                check("GET /api/shutdown returns 404 (not duplicated POST route)",
+                      get_sd_code == 404 and not session.shutdown_event.is_set(),
+                      f"code={get_sd_code}")
+
+                # 6. Licenses & Diagnostics ZIP export
+                with urllib.request.urlopen(base + "/api/licenses", timeout=15) as res:
+                    lic = json.loads(res.read().decode("utf-8"))
+                check("/api/licenses exposes third-party notice text",
+                      "MIT" in lic.get("text", ""), str(lic)[:120])
+
+                with urllib.request.urlopen(base + "/api/diagnostics/export", timeout=20) as res:
+                    zblob = res.read()
+                zf = zipfile.ZipFile(io_bytes := __import__("io").BytesIO(zblob))
+                znames = set(zf.namelist())
+                _ = io_bytes
+                check("/api/diagnostics/export yields zip with doctor/settings/task log",
+                      {"doctor.json", "settings.json", "last_task.log"} <= znames,
+                      str(znames))
+
+                # 7. Graceful /api/shutdown triggers event
+                sd_req = urllib.request.Request(base + "/api/shutdown", data=b"{}", method="POST")
+                with urllib.request.urlopen(sd_req, timeout=10) as res:
+                    sd_res = json.loads(res.read().decode("utf-8"))
+                check("/api/shutdown sets session shutdown event",
+                      sd_res.get("ok") is True and session.shutdown_event.is_set())
+            finally:
+                server.shutdown()
+                server.server_close()
+                CFG.close_logger()
+

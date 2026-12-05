@@ -314,60 +314,60 @@ def _name_shape_score(name_lengths: list[int], member_lengths: list[int],
 
 def profile_jar(path: Path, sample: int = 400) -> JarProfile:
     prof = JarProfile(path=path)
-    zf = zipfile.ZipFile(path)
-    names = zf.namelist()
-    prof.entries = len(names)
-    class_names = [n for n in names if n.endswith(".class")]
-    prof.classes = len(class_names)
-    prof.resources = prof.entries - prof.classes
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+        prof.entries = len(names)
+        class_names = [n for n in names if n.endswith(".class")]
+        prof.classes = len(class_names)
+        prof.resources = prof.entries - prof.classes
 
-    joined = "\n".join(names)
-    _minecraft_identity(prof, zf, names, joined, path)
-    prof.java_versions = _java_versions(zf, class_names)
+        joined = "\n".join(names)
+        _minecraft_identity(prof, zf, names, joined, path)
+        prof.java_versions = _java_versions(zf, class_names)
 
-    # deep sample for naming statistics
-    step = max(1, len(class_names) // sample)
-    picked = class_names[::step][:sample]
-    name_lengths: list[int] = []
-    member_lengths: list[int] = []
-    stem_hits = 0
-    stem_total = 0
-    pkg_counter: dict[str, int] = {}
-    unicode_names = 0
-    structural: dict[str, int] = {}
+        # deep sample for naming statistics
+        step = max(1, len(class_names) // sample)
+        picked = class_names[::step][:sample]
+        name_lengths: list[int] = []
+        member_lengths: list[int] = []
+        stem_hits = 0
+        stem_total = 0
+        pkg_counter: dict[str, int] = {}
+        unicode_names = 0
+        structural: dict[str, int] = {}
 
-    cp_strings: list[str] = []
-    for n in picked:
-        try:
-            data = zf.read(n)
-            cf = parse(data)
-        except Exception:
-            continue
-        # structural fingerprints: ZKM ships no runtime library, so packages
-        # alone can never identify it - the bytecode shape has to.  Count one
-        # hit per class per fingerprint: attribute() gates on the share of
-        # classes, and occurrence counts would let a single jumpy class carry
-        # the whole jar over the 10% line.
-        for k, v in OB.inspect_class(cf).items():
-            structural[k] = structural.get(k, 0) + (1 if v else 0)
-        cp_strings.extend(_pool_strings(cf))
-        if "/" in n:
-            pkg = n.rsplit("/", 1)[0]
-            pkg_counter[pkg] = pkg_counter.get(pkg, 0) + 1
-        simple = cf.name.rsplit("/", 1)[-1]
-        if any(ord(ch) > 127 for ch in simple):
-            unicode_names += 1
-        name_lengths.append(len(simple))
-        prof.sample_classes.append(cf.name)
-        for mn, _d in cf.method_sigs() + cf.field_sigs():
-            if mn.startswith("<"):
+        cp_strings: list[str] = []
+        for n in picked:
+            try:
+                data = zf.read(n)
+                cf = parse(data)
+            except Exception:
                 continue
-            member_lengths.append(len(mn))
-            stem_total += 1
-            if _STEM_RE.search(mn):
-                stem_hits += 1
-            if any(ord(ch) > 127 for ch in mn):
+            # structural fingerprints: ZKM ships no runtime library, so packages
+            # alone can never identify it - the bytecode shape has to.  Count one
+            # hit per class per fingerprint: attribute() gates on the share of
+            # classes, and occurrence counts would let a single jumpy class carry
+            # the whole jar over the 10% line.
+            for k, v in OB.inspect_class(cf).items():
+                structural[k] = structural.get(k, 0) + (1 if v else 0)
+            cp_strings.extend(_pool_strings(cf))
+            if "/" in n:
+                pkg = n.rsplit("/", 1)[0]
+                pkg_counter[pkg] = pkg_counter.get(pkg, 0) + 1
+            simple = cf.name.rsplit("/", 1)[-1]
+            if any(ord(ch) > 127 for ch in simple):
                 unicode_names += 1
+            name_lengths.append(len(simple))
+            prof.sample_classes.append(cf.name)
+            for mn, _d in cf.method_sigs() + cf.field_sigs():
+                if mn.startswith("<"):
+                    continue
+                member_lengths.append(len(mn))
+                stem_total += 1
+                if _STEM_RE.search(mn):
+                    stem_hits += 1
+                if any(ord(ch) > 127 for ch in mn):
+                    unicode_names += 1
 
     prof.unicode_names = unicode_names
     prof.top_packages = sorted(pkg_counter.items(), key=lambda kv: -kv[1])[:12]

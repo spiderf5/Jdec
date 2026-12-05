@@ -82,6 +82,11 @@ public final class JdecBehaveDriver {
             new java.util.WeakHashMap<ClassLoader, java.util.Map<String, Class<?>>>();
 
     public static void main(String[] args) throws Exception {
+        // Initialize JDK filesystem providers (e.g. ZipFileSystemProvider) from the
+        // privileged driver frame before target code triggers ServiceLoader under sandbox.
+        try {
+            java.nio.file.spi.FileSystemProvider.installedProviders();
+        } catch (Throwable ignored) {}
         List<String> lines = Files.readAllLines(Paths.get(args[0]), StandardCharsets.UTF_8);
         ClassLoader parent = platformLoader();
         URLClassLoader left = new URLClassLoader(urls(args[1], args), parent);

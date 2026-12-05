@@ -179,13 +179,25 @@ def _same_value(a, b, memo) -> bool:
     if isinstance(a, dict) and isinstance(b, dict):
         if set(a) != set(b):
             return False
-        return all(_same_value(a[k], b[k], memo) for k in a)
+        key = (id(a), id(b))
+        if key in memo:
+            return memo[key]
+        memo[key] = True
+        ok = all(_same_value(a[k], b[k], memo) for k in a)
+        memo[key] = ok
+        return ok
     if isinstance(a, list) and isinstance(b, list):
         # a model collection's items: without this branch every Obj holding a
         # list read as "different static state" (the false DIFF on HMCL)
         if len(a) != len(b):
             return False
-        return all(_same_value(x, y, memo) for x, y in zip(a, b))
+        key = (id(a), id(b))
+        if key in memo:
+            return memo[key]
+        memo[key] = True
+        ok = all(_same_value(x, y, memo) for x, y in zip(a, b))
+        memo[key] = ok
+        return ok
     return False
 
 
@@ -229,87 +241,89 @@ def _verdict(left: Outcome, right: Outcome,
 
 
 def compare_method(left_jar, right_jar, row: tuple[str, str, str],
-                   *, trials: int = 4, shared_cache: dict | None = None
+                   *, trials: int = 4, shared_cache: dict | None = None,
+                   classpath=(), cp_cache: dict | None = None
                    ) -> MethodDiff:
     cls, name, desc = row
-    left = Universe(left_jar, shared_cache)
-    right = Universe(right_jar, shared_cache)
     from .models import Models
     model = Models()
     reasons: list[str] = []
     evidence = "value"
-    for trial in range(max(1, trials)):
-        try:
-            left_heap, right_heap = Heap(), Heap()
-            args = _inputs(desc, left_heap, trial)
-            right_args = _inputs(desc, right_heap, trial)
-            left_it = Interp(left, left_heap, model)
-            right_it = Interp(right, right_heap, model)
-            # class initialisers run in epoch 0 (their Opaques are structural
-            # placeholders); the method under test runs in epoch 1. A clinit
-            # that throws is deterministic on both sides (same static prefix,
-            # same exception later) and does not poison the run — but the two
-            # sides must agree on *whether and what* it threw, otherwise the
-            # remaining state diverges before the method even starts.
-            init_results = []
-            for it in (left_it, right_it):
-                threw = ""
-                try:
-                    it._ensure_init(cls)
-                except JavaThrow as exc:
-                    threw = exc.cls
-                except Exception:  # noqa: BLE001 - deterministic both sides
-                    threw = "<unmodelled>"
-                init_results.append(threw)
-            if init_results[0] != init_results[1]:
-                reasons.append("class initialisation differs: "
-                               f"{init_results[0]!r} vs {init_results[1]!r}")
+    with Universe(left_jar, shared_cache, classpath=classpath, cp_cache=cp_cache) as left, \
+            Universe(right_jar, shared_cache, classpath=classpath, cp_cache=cp_cache) as right:
+        for trial in range(max(1, trials)):
+            try:
+                left_heap, right_heap = Heap(), Heap()
+                args = _inputs(desc, left_heap, trial)
+                right_args = _inputs(desc, right_heap, trial)
+                left_it = Interp(left, left_heap, model)
+                right_it = Interp(right, right_heap, model)
+                # class initialisers run in epoch 0 (their Opaques are structural
+                # placeholders); the method under test runs in epoch 1. A clinit
+                # that throws is deterministic on both sides (same static prefix,
+                # same exception later) and does not poison the run — but the two
+                # sides must agree on *whether and what* it threw, otherwise the
+                # remaining state diverges before the method even starts.
+                init_results = []
+                for it in (left_it, right_it):
+                    threw = ""
+                    try:
+                        it._ensure_init(cls)
+                    except JavaThrow as exc:
+                        threw = exc.cls
+                    except Exception:  # noqa: BLE001 - deterministic both sides
+                        threw = "<unmodelled>"
+                    init_results.append(threw)
+                if init_results[0] != init_results[1]:
+                    reasons.append("class initialisation differs: "
+                                   f"{init_results[0]!r} vs {init_results[1]!r}")
+                    continue
+                left_heap.epoch = 1
+                right_heap.epoch = 1
+                if name == "<init>":
+                    left_out = left_it.invoke(
+                        cls, name, desc, Obj(cls, {}), args)
+                    right_out = right_it.invoke(
+                        cls, name, desc, Obj(cls, {}), right_args)
+                    if left_out.kind == "return" and right_out.kind == "return":
+                        left_out.value = left_out.value or Obj(cls, {})
+                        right_out.value = right_out.value or Obj(cls, {})
+                else:
+                    # Each side gets its own zero-state stand-in receiver so
+                    # mutations to `this` on left cannot leak into right.
+                    left_receiver = Obj(cls, {})
+                    right_receiver = Obj(cls, {})
+                    left_out = left_it.invoke(
+                        cls, name, desc, left_receiver, args)
+                    right_out = right_it.invoke(
+                        cls, name, desc, right_receiver, right_args)
+                verdict, reason = _verdict(
+                    left_out, right_out, left_heap, right_heap,
+                    compare_statics=not (init_results[0] or init_results[1]))
+                evidence = ("throw" if left_out.kind == "throw" else "value")
+            except Exception as exc:  # noqa: BLE001 - an engine bug is not a diff
+                reasons.append(f"engine error: {type(exc).__name__}: {exc}"[:160])
                 continue
-            left_heap.epoch = 1
-            right_heap.epoch = 1
-            if name == "<init>":
-                left_out = left_it.invoke(
-                    cls, name, desc, Obj(cls, {}), args)
-                right_out = right_it.invoke(
-                    cls, name, desc, Obj(cls, {}), right_args)
-                if left_out.kind == "return" and right_out.kind == "return":
-                    left_out.value = left_out.value or Obj(cls, {})
-                    right_out.value = right_out.value or Obj(cls, {})
-            else:
-                # A plain None receiver makes any aload_0 / getfield fail, so
-                # instance methods were never judged by the interpreter. Both
-                # sides get the same zero-state stand-in: it is deterministic
-                # and any call on it still goes through the model layer.
-                receiver = Obj(cls, {})
-                left_out = left_it.invoke(
-                    cls, name, desc, receiver, args)
-                right_out = right_it.invoke(
-                    cls, name, desc, receiver, right_args)
-            verdict, reason = _verdict(
-                left_out, right_out, left_heap, right_heap,
-                compare_statics=not (init_results[0] or init_results[1]))
-            evidence = ("throw" if left_out.kind == "throw" else "value")
-        except Exception as exc:  # noqa: BLE001 - an engine bug is not a diff
-            reasons.append(f"engine error: {type(exc).__name__}: {exc}"[:160])
-            continue
-        if verdict == "diff":
-            return MethodDiff(row, "diff", reason, trials, evidence)
-        if verdict == "inconclusive":
-            reasons.append(reason)
+            if verdict == "diff":
+                return MethodDiff(row, "diff", reason, trials, evidence)
+            if verdict == "inconclusive":
+                reasons.append(reason)
     if reasons:
         return MethodDiff(row, "inconclusive", reasons[0], trials)
     return MethodDiff(row, "same", "", trials, evidence)
 
 
 def compare_rows(left_jar, right_jar, rows, *, trials: int = 4,
-                 progress=None) -> InterpReport:
+                 progress=None, classpath=()) -> InterpReport:
     import time as _time
     report = InterpReport()
     started = _time.monotonic()
     cache: dict = {}
+    cp_cache: dict = {}
     for i, row in enumerate(rows or []):
         report.rows.append(compare_method(left_jar, right_jar, row,
-                                          trials=trials, shared_cache=cache))
+                                          trials=trials, shared_cache=cache,
+                                          classpath=classpath, cp_cache=cp_cache))
         if progress:
             progress(i + 1, len(rows))
     report.elapsed = _time.monotonic() - started

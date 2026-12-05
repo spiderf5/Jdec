@@ -840,3 +840,97 @@ def test_readme_doc_links() -> None:
     missing = [rel for _, rel in links if not (repo / rel).is_file()]
     check("every linked document is committed", not missing,
           ", ".join(missing))
+
+
+def test_hardened_scan_and_pass2_recovery() -> None:
+    """Regression checks: scan_strings parity, analyze FQCN guard, Pass 2 path & native cache."""
+    print("hardening: scan_strings, analyze blob FQCN filter, decompile pass 2 package paths")
+    import io
+    import contextlib
+    from unittest.mock import patch
+    from jdec import analyze as AZ
+    from jdec import decompile as DC
+    from jdec import engines as EN
+    from jdec import native_scan as NS
+    from jdec import probe as PB
+    from jdec import stubs as SB
+
+    # 1. native_scan.scan_strings regex fast path preserves byte-exact edge behavior
+    payload = b"\x00abcd\x7fhello!\x80\x1fworld12345end"
+    check("scan_strings handles short/non-ASCII delimiters and EOF",
+          NS.scan_strings(payload, min_len=5, limit=2) == ["hello!", "world12345end"],
+          str(NS.scan_strings(payload, min_len=5, limit=2)))
+    check("scan_strings limit=1 stops early",
+          NS.scan_strings(payload, min_len=5, limit=1) == ["hello!"])
+    check("scan_strings empty input returns []", NS.scan_strings(b"") == [])
+
+    # 2. analyze.class_signals must not count long internal JVM names as encrypted blobs
+    stub_cf = CF.parse(SB.build_stub_class_bytes("a/B"))
+    sig = AZ.class_signals(
+        stub_cf,
+        strings=[
+            "com/example/very/long/package/ClassOne",
+            "com/example/very/long/package/ClassTwo",
+            "com/example/very/long/package/ClassThree",
+        ],
+    )
+    check("analyze ignores FQCN strings in blob counter",
+          sig.blobs == 0 and "encrypted-strings" not in sig.signals, str(sig))
+
+    # 3. _jar_index native_counts cache + Pass 2 package & collision retention
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        jar = root / "pkg_col.jar"
+        with zipfile.ZipFile(jar, "w") as z:
+            z.writestr("pkg/A.class", SB.build_stub_class_bytes("pkg/A"))
+            z.writestr("pkg/a.class", SB.build_stub_class_bytes("pkg/a"))
+            z.writestr("pkg/Foo.class", SB.build_stub_class_bytes("pkg/Foo"))
+
+        nc: dict[str, int] = {}
+        good, broken, _ = DC._jar_index(jar, validate=True, native_counts=nc)
+        check("_jar_index returns packaged case-colliding and normal classes",
+              sorted(good) == ["pkg/A", "pkg/Foo", "pkg/a"] and not broken, str(good))
+
+        # Mock a lead engine failure followed by Pass 2 recovery of pkg/A and pkg/Foo
+        out_dir = root / "out"
+        stage_dir = root / "stage"
+
+        def fake_run(eng, engines_dir, inp, odir, **kw):
+            odir_p = Path(odir)
+            odir_p.mkdir(parents=True, exist_ok=True)
+            if "out1_" in odir_p.name or "_iso_" in odir_p.name:
+                return EN.RunResult(eng.key, kw.get("variant", "default"), True, {})
+            if eng.key != "vineflower":
+                return EN.RunResult(eng.key, kw.get("variant", "default"), True, {})
+            produced: dict[str, Path] = {}
+            with zipfile.ZipFile(inp) as rz:
+                names = set(rz.namelist())
+                for cls_rel, body in (
+                    ("pkg/A", "package pkg;\npublic class A {}\n"),
+                    ("pkg/Foo", "package pkg;\npublic class Foo {}\n"),
+                ):
+                    if cls_rel + ".class" in names:
+                        dest = odir_p / (cls_rel + ".java")
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(body, encoding="utf-8")
+                        produced[cls_rel + ".java"] = dest
+            return EN.RunResult(eng.key, kw.get("variant", "default"), True, produced)
+
+        with patch.object(EN.Engine, "available", return_value=True), \
+             patch.object(EN, "run_engine", side_effect=fake_run), \
+             patch.object(PB, "profile_jar", return_value=PB.JarProfile(path=jar, classes=3)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rep = DC.decompile(
+                jar, out_dir, stage_dir,
+                engine_order=["cfr", "vineflower"], verify_all=False,
+            )
+        oc_a = rep.outcomes.get("pkg/A")
+        oc_foo = rep.outcomes.get("pkg/Foo")
+        check("Pass 2 preserves package dir and case-collision escaping on pkg/A",
+              oc_a is not None and oc_a.rel == "pkg/%41.java"
+              and (out_dir / "src" / "pkg" / "%41.java").is_file(),
+              str(oc_a))
+        check("Pass 2 preserves package dir on pkg/Foo",
+              oc_foo is not None and oc_foo.rel == "pkg/Foo.java"
+              and (out_dir / "src" / "pkg" / "Foo.java").is_file(),
+              str(oc_foo))

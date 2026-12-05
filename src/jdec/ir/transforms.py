@@ -57,6 +57,23 @@ _INT_BIN = {
     0x7C: lambda a, b: (a & 0xFFFFFFFF) >> (b & 0x1F),  # iushr
 }
 
+def _signed_byte(v: int) -> int:
+    v &= 0xFF
+    return v - 0x100 if v > 0x7F else v
+
+
+def _signed_short(v: int) -> int:
+    v &= 0xFFFF
+    return v - 0x10000 if v > 0x7FFF else v
+
+
+_INT_UNARY = {
+    0x74: lambda v: -v,                             # ineg
+    0x91: _signed_byte,                             # i2b
+    0x92: lambda v: v & 0xFFFF,                     # i2c
+    0x93: _signed_short,                            # i2s
+}
+
 _IF_ICMP = {0x9F: lambda a, b: a == b, 0xA0: lambda a, b: a != b,
             0xA1: lambda a, b: a < b, 0xA2: lambda a, b: a >= b,
             0xA3: lambda a, b: a > b, 0xA4: lambda a, b: a <= b}
@@ -169,9 +186,23 @@ def _iter_rounds(prog, apply):
 
 
 def fold_constants(prog, cf=None) -> int:
-    """[const a][const b][iadd] -> [const a+b]."""
+    """Fold constant int binary and unary/narrowing arithmetic ops."""
     def one(p) -> bool:
         insns = p.insns
+        for i in range(len(insns) - 1):
+            a, op = insns[i], insns[i + 1]
+            u_calc = _INT_UNARY.get(op.op)
+            if u_calc is not None:
+                v = int_const(a, cf)
+                if v is not None:
+                    raw = u_calc(v) & 0xFFFFFFFF
+                    value = raw if raw < 0x80000000 else raw - 0x100000000
+                    if -32768 <= value <= 32767:
+                        folded = _const_insn(op.pc, value)
+                        p.note("fold", left=v, op=op.op, result=value)
+                        if not _refused(p.remove, {a.pc}):
+                            p.replace(op.pc, [folded])
+                            return True
         for i in range(len(insns) - 2):
             a, b, op = insns[i], insns[i + 1], insns[i + 2]
             calc = _INT_BIN.get(op.op)
@@ -321,15 +352,18 @@ def reachable_pcs(insns, handlers, code_len: int = 0) -> set[int]:
 
 
 def thread_jumps(prog) -> int:
-    """[goto A] where A is itself [goto B] -> [goto B].
+    """Bypass chains of `[goto A] -> [goto B]` on gotos and conditional branches.
 
-    Only jumps are bypassed, and a jump never changes the operand stack, so the
-    destination's frame still applies. Cycles are left alone.
+    Only intermediate `goto` hops are bypassed, and a jump never alters the
+    operand stack, so target frames remain valid. Cycles are left alone, and
+    conditional branches are only retargeted when the new offset fits s16.
     """
     by_pc = {ins.pc: ins for ins in prog.insns}
     changed = 0
     for ins in prog.insns:
-        if ins.op not in (OP_GOTO, OP_GOTO_W) or ins.arg is None:
+        is_goto = ins.op in (OP_GOTO, OP_GOTO_W)
+        is_cond = (0x99 <= ins.op <= 0xA6) or ins.op in (0xC6, 0xC7)
+        if not (is_goto or is_cond) or ins.arg is None:
             continue
         target = ins.pc + ins.arg
         seen = {ins.pc, target}
@@ -345,6 +379,8 @@ def thread_jumps(prog) -> int:
             chain.append(hop)
             target = hop
         if target == ins.pc + ins.arg:
+            continue
+        if is_cond and not -32768 <= (target - ins.pc) <= 32767:
             continue
         prog.retarget(ins.pc, target, kind="thread",
                       chain=chain, target=target)

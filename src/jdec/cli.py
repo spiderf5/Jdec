@@ -8,6 +8,7 @@ import zlib
 from pathlib import Path
 
 from . import container as CT
+from . import toolchain as TC
 from .cli_args import DEFAULT_ENGINES_DIR, build_parser
 
 __all__ = ["main", "build_parser", "DEFAULT_ENGINES_DIR"]
@@ -64,9 +65,12 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         print(f"cannot read the input: {type(exc).__name__}: {exc}{hint}")
         return 2
-    except CT.ContainerError as exc:
+    except (CT.ContainerError, TC.ToolchainError) as exc:
         print(str(exc))
         return 2
+    except KeyboardInterrupt:
+        print("\ninterrupted")
+        return 130
     except BrokenPipeError:
         # `jdec decompile big.jar | head` closes the pipe mid-report; that is
         # the reader's choice, not a failure of the run.

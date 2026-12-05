@@ -75,3 +75,8 @@ study/
 jdk25/
 # stub-jar cache fingerprints (rebuilt from STUB_SOURCES)
 engines/*.sha256
+
+# desktop exe build outputs
+dist_desktop/
+build_desktop/
+*.spec

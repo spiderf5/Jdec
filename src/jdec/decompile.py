@@ -75,14 +75,22 @@ class Report:
 # jar handling
 # --------------------------------------------------------------------------
 
-def _jar_index(jar: Path, limit: int = 0,
-               validate: bool = True) -> tuple[list[str], list[str], dict[str, str]]:
+def _jar_index(
+    jar: Path,
+    limit: int = 0,
+    validate: bool = True,
+    native_counts: dict[str, int] | None = None,
+) -> tuple[list[str], list[str], dict[str, str]]:
     """Index a jar by class *internal* name.
 
     Entry paths and internal names are not always the same thing (relocated or
     jar-in-jar layouts), and everything downstream - output paths, produced-set
     checks - is keyed on the internal name. Returns (good, broken, entry_map),
     where entry_map is internal name -> zip entry path.
+
+    When *native_counts* is supplied alongside *validate=True*, populates
+    ``native_counts[name]`` with the count of ``ACC_NATIVE`` methods so later
+    passes do not have to reopen and re-parse every class just for that.
 
     Reads straight from the archive; unpacking thousands of tiny files to disk
     is far slower than re-reading a zip entry when we need it.
@@ -107,6 +115,10 @@ def _jar_index(jar: Path, limit: int = 0,
                 continue
             good.append(cf.name)
             entries[cf.name] = n
+            if native_counts is not None:
+                nat = sum(1 for m in cf.methods if m.access_flags & CF.ACC_NATIVE)
+                if nat:
+                    native_counts[cf.name] = nat
     return good, broken, entries
 
 
@@ -328,8 +340,11 @@ def decompile(
 
     # A single unparsable class makes Vineflower abort the whole run, so
     # validate up front and quarantine anything we cannot read.
-    good, broken, entries = _jar_index(input_path, limit=limit,
-                                       validate=not skip_precheck)
+    native_counts: dict[str, int] | None = {} if not skip_precheck else None
+    good, broken, entries = _jar_index(
+        input_path, limit=limit, validate=not skip_precheck,
+        native_counts=native_counts,
+    )
     if broken:
         print(f"  quarantined {len(broken)} unreadable class(es): "
               + ", ".join(broken[:4]) + ("..." if len(broken) > 4 else ""))
@@ -476,7 +491,7 @@ def decompile(
         else:
             suspect_batches = [suspects]
 
-        candidates: dict[str, list[tuple[str, str, Path, Quality]]] = {}
+        candidates: dict[str, list[tuple[str, str, Path, str, Quality]]] = {}
         variants = ["default", "lenient"]
         for ekey in order:
             for variant in variants:
@@ -503,15 +518,19 @@ def decompile(
                                       timeout=timeout, memory=memory, extra_cp=classpath)
                     if not r.files:
                         continue
+                    batch_set = set(batch)
+                    batch_outers: dict[str, list[str]] = {}
+                    for s in batch:
+                        batch_outers.setdefault(s.split("$", 1)[0], []).append(s)
                     for rel, path in r.files.items():
                         stem = rel[:-5]
-                        if stem not in batch:
-                            # an engine may inline a nested class under its outer
-                            if not any(s.split("$", 1)[0] == stem for s in batch):
-                                continue
-                            targets = [s for s in batch if s.split("$", 1)[0] == stem]
-                        else:
+                        if stem in batch_set:
                             targets = [stem]
+                        else:
+                            # an engine may inline a nested class under its outer
+                            targets = batch_outers.get(stem, ())
+                            if not targets:
+                                continue
                         try:
                             src = path.read_text("utf-8", "replace")
                         except Exception:
@@ -521,7 +540,7 @@ def decompile(
                             if gt is None:
                                 continue
                             q = evaluate(src, gt)
-                            candidates.setdefault(t, []).append((ekey, variant, path, q))
+                            candidates.setdefault(t, []).append((ekey, variant, path, stem, q))
                             matched += 1
                 if matched:
                     print(f"    {eng.label}[{variant}]: {matched} candidate(s)")
@@ -530,14 +549,14 @@ def decompile(
                           + (f" ({r.error})" if r.error else ""))
 
         for name, cands in candidates.items():
-            cands.sort(key=lambda c: -c[3].score)
+            cands.sort(key=lambda c: -c[4].score)
             best = None
-            for ekey, variant, path, q in cands:
-                if better(q, best[3] if best else None):
-                    best = (ekey, variant, path, q)
+            for ekey, variant, path, stem, q in cands:
+                if better(q, best[4] if best else None):
+                    best = (ekey, variant, path, stem, q)
             if best is None:
                 continue
-            ekey, variant, path, q = best
+            ekey, variant, path, stem, q = best
             o = outcomes[name]
             retried += 1
             prev_truth = truth.get(name)
@@ -547,10 +566,10 @@ def decompile(
             if prev_truth is not None and o.rel and (src_dir / o.rel).exists():
                 prev_q = _quality_of(src_dir / o.rel, prev_truth)
             if o.status != "ok" or (prev_q is not None and better(q, prev_q)):
-                # path.stem is what the engine actually wrote; when it inlined
-                # this nested class into its outer file, `name + ".java"`
-                # copied the whole outer source a second time under `A$B.java`
-                rel = _out_rel(name, path.stem, colliding)
+                # `stem` (from `rel[:-5]`) preserves package directories and matches
+                # the internal-name keys stored in `colliding`, whereas `path.stem`
+                # strips packages and bypassed case-collision percent-encoding.
+                rel = _out_rel(name, stem, colliding)
                 dest = src_dir / rel
                 owner = name.split("$", 1)[0]
                 if owner != name and _owns_file(outcomes.get(owner), rel, dest):
@@ -623,15 +642,26 @@ def decompile(
         coverage = (cov_sum / cov_n) if cov_n else None
     else:
         coverage = None
-        with zipfile.ZipFile(input_path) as z:
+        if native_counts is not None:
             for name in good:
                 o = outcomes[name]
                 if o.status == "missing":
                     o.status = "failed"
-                try:
-                    _count_native(o, CF.parse(z.read(entries.get(name, name + ".class"))))
-                except Exception:
-                    continue
+                n_nat = native_counts.get(name, 0)
+                if n_nat:
+                    o.native_methods = n_nat
+                    native_total += n_nat
+                    native_classes += 1
+        else:
+            with zipfile.ZipFile(input_path) as z:
+                for name in good:
+                    o = outcomes[name]
+                    if o.status == "missing":
+                        o.status = "failed"
+                    try:
+                        _count_native(o, CF.parse(z.read(entries.get(name, name + ".class"))))
+                    except Exception:
+                        continue
 
     if native_total:
         print(f"  {native_total} native method(s) in {native_classes} class(es) "
@@ -727,18 +757,24 @@ def _scan_error_markers(src_dir: Path, all_names: list[str],
     re-ran every engine over a class that had come out perfectly.
     """
     suspects: list[str] = []
+    notes_cache: dict[str, bool] = {}
     for name in all_names:
         o = outcomes.get(name)
         if o is None or not o.rel:
             continue
-        p = src_dir / o.rel
-        if not p.exists():
-            continue
-        try:
-            head = p.read_text("utf-8", "replace")
-        except Exception:
-            continue
-        if find_engine_notes(head):
+        has_note = notes_cache.get(o.rel)
+        if has_note is None:
+            p = src_dir / o.rel
+            if not p.exists():
+                notes_cache[o.rel] = False
+                continue
+            try:
+                head = p.read_text("utf-8", "replace")
+                has_note = bool(find_engine_notes(head))
+            except Exception:
+                has_note = False
+            notes_cache[o.rel] = has_note
+        if has_note:
             o.status = "missing"
             suspects.append(name)
     return suspects

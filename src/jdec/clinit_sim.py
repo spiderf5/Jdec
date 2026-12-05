@@ -180,8 +180,8 @@ def _sym_newarray(insn, cf, stack, raw_code: bytes = b""):
         cname = _cp_class_name(cf, idx) or "?"
         if cname == "java/lang/String":
             stack.append(("str_arr", [None] * n if n is not None else []))
-        elif cname == "[I":
-            stack.append(("int2d", {}))     # array of int[] rows
+        elif cname in ("[I", "[B", "[S"):
+            stack.append(("int2d", {}))     # array of int[]/byte[] rows
         elif cname == "[J":
             stack.append(("long2d", {}))
         else:
@@ -192,7 +192,7 @@ def _sym_newarray(insn, cf, stack, raw_code: bytes = b""):
         atype = insn.arg if insn.arg is not None else raw_code[insn.pc + 1]
         if atype == 11:  # T_LONG
             stack.append(("long_arr", [None] * n if n is not None else []))
-        elif atype == 10:  # T_INT
+        elif atype in (8, 9, 10):  # T_BYTE / T_SHORT / T_INT
             stack.append(("int_arr", [None] * n if n is not None else []))
         else:
             stack.append(("obj_arr", {}))
@@ -201,7 +201,7 @@ def _sym_newarray(insn, cf, stack, raw_code: bytes = b""):
             stack.pop()
         idx = insn.arg if insn.arg is not None else u2(insn.pc + 1)
         cname = _cp_class_name(cf, idx) or "?"
-        if cname.startswith("[[I"):
+        if cname.startswith(("[[I", "[[B", "[[S")):
             stack.append(("int2d", {}))
         elif cname.startswith("[[J"):
             stack.append(("long2d", {}))
@@ -226,9 +226,11 @@ def _store_into(arr, index, value) -> None:
         return
     kind, payload = arr
     idx = index[1] if isinstance(index, tuple) and index[0] == "int" else None
+    if idx is None:
+        return
     if isinstance(payload, dict):
         payload[idx] = value
-    elif isinstance(payload, list) and idx is not None and 0 <= idx < len(payload):
+    elif isinstance(payload, list) and 0 <= idx < len(payload):
         payload[idx] = value[1] if isinstance(value, tuple) else value
 
 
@@ -452,14 +454,18 @@ def collect_fields(cf, method_name: str = "<clinit>",
 # ---------------------------------------------------------------------------
 
 def rows_of(sym) -> list:
-    """Two-dimensional array symbol (``int2d``/``long2d``) -> list of rows."""
+    """Two-dimensional array symbol (``int2d``/``long2d``/``obj_arr``) -> list of rows."""
     if not isinstance(sym, tuple) or not isinstance(sym[1], dict):
         return []
     out = []
-    for k in sorted(sym[1]):
+    for k in sorted(k for k in sym[1] if k is not None):
         row = sym[1][k]
-        out.append(list(row[1]) if isinstance(row, tuple)
-                   and isinstance(row[1], list) else [])
+        if isinstance(row, tuple) and isinstance(row[1], list):
+            out.append(list(row[1]))
+        elif isinstance(row, tuple) and isinstance(row[1], dict):
+            out.append(flat_of(row))
+        else:
+            out.append([])
     return out
 
 
@@ -474,7 +480,7 @@ def flat_of(sym):
     if isinstance(payload, list):
         return [v[1] if isinstance(v, tuple) else v for v in payload]
     if isinstance(payload, dict):
-        return [flat_of(payload[k]) for k in sorted(payload)
+        return [flat_of(payload[k]) for k in sorted(k for k in payload if k is not None)
                 if payload[k] is not None]
     if kind == "null":
         return None

@@ -77,6 +77,220 @@
   }
 
   /* ------------------------------------------------------------------ tree */
+  async function refreshDoctorBadge() {
+    try {
+      const res = await fetch("/api/doctor");
+      const doc = await res.json();
+      const pill = $("doctor-pill");
+      const st = (doc.status || "unknown").toUpperCase();
+      pill.textContent = "ENV: " + st;
+      pill.className = "env-pill " + (doc.status || "");
+      return doc;
+    } catch (err) {
+      $("doctor-pill").textContent = "ENV: ERROR";
+      return null;
+    }
+  }
+
+  async function initDesktopSession() {
+    try {
+      const res = await fetch("/api/session");
+      const sess = await res.json();
+      renderRecentList(sess.recent || []);
+      if (sess.work_dir) $("hub-path").value = sess.work_dir;
+      refreshDoctorBadge();
+      if (!sess.has_target) {
+        $("target-summary").textContent = "No target opened";
+        $("hub-modal").hidden = false;
+      }
+      if (sess.task && sess.task.status === "running") {
+        $("hub-modal").hidden = false;
+        pollTask(0);
+      }
+    } catch (err) { /* direct static mock servers omit /api/session gracefully */ }
+  }
+
+  function renderRecentList(items) {
+    const box = $("recent-list");
+    if (!items || !items.length) {
+      box.innerHTML = '<div class="muted" style="padding:6px;">No recent targets yet.</div>';
+      return;
+    }
+    box.innerHTML = items.map((it) => (
+      '<div class="recent-item" data-path="' + esc(it.path) + '">'
+      + '<span class="recent-name" title="' + esc(it.path) + '">' + esc(it.name || it.path) + "</span>"
+      + '<span class="recent-kind">' + esc(it.kind || "") + "</span></div>"
+    )).join("");
+    Array.prototype.forEach.call(box.querySelectorAll(".recent-item"), (el) => {
+      el.addEventListener("click", () => {
+        const p = el.getAttribute("data-path");
+        $("hub-path").value = p;
+        openWorkspacePath(p);
+      });
+    });
+  }
+
+  async function openWorkspacePath(p) {
+    if (!p) { toast("Choose a .jar file or workspace directory first"); return; }
+    try {
+      const res = await fetch("/api/workspace/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: p }),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "Cannot open path");
+      currentData.selected = null;
+      state.bytecodeCache = {};
+      state.diffCache = {};
+      state.auditLoaded = false;
+      $("hub-modal").hidden = true;
+      toast("Opened: " + data.work_dir);
+      await loadTree();
+      initDesktopSession();
+    } catch (err) { toast("Open failed: " + err.message, 4000); }
+  }
+
+  async function pickNative(mode) {
+    try {
+      toast("Opening native selector...");
+      const res = await fetch("/api/pick?mode=" + encodeURIComponent(mode));
+      const data = await res.json();
+      if (data.ok && data.path) {
+        $("hub-path").value = data.path;
+        toast("Selected: " + data.path);
+      }
+    } catch (err) { toast("Picker failed: " + err, 3000); }
+  }
+
+  async function uploadDroppedFile(file) {
+    if (!file) return;
+    try {
+      toast("Uploading " + file.name + " ...");
+      const res = await fetch("/api/upload_jar", {
+        method: "POST",
+        headers: { "X-Filename": encodeURIComponent(file.name) },
+        body: await file.arrayBuffer(),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "Upload failed");
+      $("hub-path").value = data.path;
+      $("hub-modal").hidden = true;
+      currentData.selected = null;
+      state.bytecodeCache = {};
+      state.diffCache = {};
+      state.auditLoaded = false;
+      toast("Loaded: " + file.name);
+      await loadTree();
+      initDesktopSession();
+    } catch (err) { toast("Drop upload failed: " + err.message, 4000); }
+  }
+
+  let _pollTimer = null;
+  async function startUiTask(kindOverride) {
+    const kind = kindOverride || $("task-kind").value;
+    const payload = {
+      kind: kind,
+      target: $("hub-path").value.trim(),
+      mapping_set: $("task-mapping").value,
+      mc_version: $("task-mc-ver").value.trim() || null,
+      cp: $("task-cp").value.trim(),
+      no_deflat: !$("opt-deflat").checked,
+      no_natives: !$("opt-natives").checked,
+      no_analyze: !$("opt-analyze").checked,
+      export_project: $("opt-export").checked,
+      allow_replay: $("opt-replay").checked,
+    };
+    try {
+      $("task-log").textContent = "Starting " + kind + " ...\n";
+      $("btn-run-task").disabled = true;
+      const endpoint = kind === "engines_install" ? "/api/engines/install" : "/api/task/start";
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "Failed to start task");
+      pollTask(0);
+    } catch (err) {
+      $("btn-run-task").disabled = false;
+      $("task-status").textContent = "error";
+      $("task-log").textContent += "ERROR: " + err.message + "\n";
+      toast("Task failed to start: " + err.message, 4000);
+    }
+  }
+
+  async function pollTask(offset) {
+    clearTimeout(_pollTimer);
+    try {
+      const res = await fetch("/api/task/status?offset=" + offset);
+      const snap = await res.json();
+      $("task-status").textContent = snap.status + (snap.exit_code != null ? " (exit " + snap.exit_code + ")" : "");
+      if (snap.log_lines && snap.log_lines.length) {
+        const box = $("task-log");
+        box.textContent += snap.log_lines.join("\n") + "\n";
+        box.scrollTop = box.scrollHeight;
+      }
+      const nextOffset = snap.log_total || offset;
+      if (snap.status === "running") {
+        _pollTimer = setTimeout(() => pollTask(nextOffset), 350);
+        return;
+      }
+      $("btn-run-task").disabled = false;
+      refreshDoctorBadge();
+      if (snap.kind === "engines_install") { openOpsModal(true); }
+      if ((snap.status === "done" || snap.status === "partial")
+          && (snap.kind === "auto" || snap.kind === "decompile") && snap.result_path) {
+        currentData.selected = null;
+        state.bytecodeCache = {};
+        state.diffCache = {};
+        state.auditLoaded = false;
+        await loadTree();
+        toast("Completed " + snap.kind + "! Workbench updated.", 4500);
+      }
+    } catch (err) {
+      $("btn-run-task").disabled = false;
+      _pollTimer = null;
+    }
+  }
+
+  async function openOpsModal(verifySha) {
+    $("ops-modal").hidden = false;
+    try {
+      const [docRes, setRes] = await Promise.all([
+        fetch("/api/doctor" + (verifySha ? "?verify=1" : "")),
+        fetch("/api/settings"),
+      ]);
+      const doc = await docRes.json();
+      const setData = (await setRes.json()).settings || {};
+      $("set-java-home").value = setData.java_home || "";
+      $("set-engines-dir").value = setData.engines_dir || "";
+      $("set-jobs").value = setData.jobs != null ? setData.jobs : 0;
+      $("set-memory").value = setData.memory || "2g";
+      const rows = [
+        ["Status", String(doc.status || "").toUpperCase() + " (jdec " + (doc.version || "") + ")"],
+        ["Mode", doc.python ? doc.python.install_mode : "-"],
+        ["java", (doc.jdk && doc.jdk.java) || "MISSING"],
+        ["javac", (doc.jdk && doc.jdk.javac) || "MISSING"],
+        ["javap", (doc.jdk && doc.jdk.javap) || "MISSING"],
+        ["Engines Dir", (doc.engines_dir && doc.engines_dir.path) || "-"],
+        ["Ghidra", (doc.optional && doc.optional.ghidra) || "missing (optional)"],
+      ];
+      if (doc.engines) {
+        Object.keys(doc.engines).forEach((k) => {
+          rows.push([doc.engines[k].label, doc.engines[k].available ? "available" : "MISSING"]);
+        });
+      }
+      if (doc.bundle) {
+        rows.push(["Bundle SHA1", doc.bundle.ok ? "OK" : "INVALID"]);
+      }
+      $("doctor-kv").innerHTML = rows.map((r) => "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>").join("");
+    } catch (err) {
+      $("doctor-kv").innerHTML = "<dt>Error</dt><dd>" + esc(err.message) + "</dd>";
+    }
+  }
+
   async function loadTree() {
     try {
       const [treeRes, annRes] = await Promise.all([
@@ -222,7 +436,7 @@
   }
 
   /* --------------------------------------------------------------- select */
-  async function selectClass(cls, silent) {
+  async function selectClass(cls, silent, targetLine) {
     if (!cls) return;
     currentData.selected = cls;
     state.source = "";
@@ -242,7 +456,7 @@
     if (!silent) updateHash(cls, state.view);
     renderTree();
     $("status-selection").textContent = cls;
-    loadSource(cls);
+    loadSource(cls, targetLine);
     loadClassInfo(cls);
     if (state.iview === "graph") loadGraph(cls);
     if (state.iview === "notes") fillNotes(cls);
@@ -252,7 +466,7 @@
     updateStatus();
   }
 
-  async function loadSource(cls) {
+  async function loadSource(cls, targetLine) {
     try {
       const res = await fetch("/api/source?class=" + encodeURIComponent(cls));
       const text = await res.text();
@@ -261,6 +475,7 @@
       $("editor-meta").textContent = text.split("\n").length + " lines";
       renderSource(text);
       buildOutline(text);
+      if (targetLine && targetLine > 0) jumpToLine(targetLine);
     } catch (err) {
       $("code-lines").innerHTML = '<div class="empty">Failed to load source: ' + esc(err) + "</div>";
     }
@@ -670,6 +885,67 @@
 
   function closePalette() { $("palette-modal").hidden = true; }
 
+  /* ----------------------------------------------------------- global search */
+  function openSearchModal() {
+    $("search-modal").hidden = false;
+    $("search-input").focus();
+    $("search-input").select();
+  }
+
+  function closeSearchModal() { $("search-modal").hidden = true; }
+
+  async function runGlobalSearch() {
+    const q = ($("search-input").value || "").trim();
+    const listEl = $("search-list");
+    const metaEl = $("search-meta");
+    if (!q) {
+      metaEl.textContent = "Type a query and press Enter.";
+      listEl.innerHTML = "";
+      return;
+    }
+    const useRegex = $("search-regex").checked ? "1" : "0";
+    metaEl.textContent = "Searching...";
+    try {
+      const url = "/api/search?q=" + encodeURIComponent(q) + "&regex=" + useRegex + "&limit=120";
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!data.ok) {
+        metaEl.textContent = data.error || "Search failed";
+        listEl.innerHTML = "";
+        return;
+      }
+      const matches = data.matches || [];
+      const modeTag = data.mode === "jar_strings" ? "JAR strings" : "source files";
+      metaEl.textContent = matches.length + (data.truncated ? "+" : "") + " hit(s) across "
+        + (data.scanned || 0) + " " + modeTag;
+      if (!matches.length) {
+        listEl.innerHTML = '<div class="empty">No matching code or string literals.</div>';
+        return;
+      }
+      listEl.innerHTML = matches.map((m, idx) => (
+        '<div class="palette-item search-hit" data-sidx="' + idx + '">'
+        + '<span class="search-hit-cls">' + esc(m.name || m.class)
+        + (m.line > 0 ? ":" + esc(m.line) : "") + "</span>"
+        + '<span class="search-hit-prev">' + esc(m.preview || "") + "</span>"
+        + "</div>"
+      )).join("");
+      Array.prototype.forEach.call(listEl.querySelectorAll("[data-sidx]"), (el) => {
+        el.addEventListener("click", () => {
+          const hit = matches[Number(el.getAttribute("data-sidx"))];
+          if (!hit) return;
+          closeSearchModal();
+          if (hit.class === currentData.selected && hit.line > 0) {
+            jumpToLine(hit.line);
+          } else {
+            selectClass(hit.class, false, hit.line || 0);
+          }
+        });
+      });
+    } catch (err) {
+      metaEl.textContent = "Search failed: " + err;
+    }
+  }
+
   function renderPalette(query) {
     const q = (query || "").trim().toLowerCase();
     const list = currentData.classes.filter((cls) => {
@@ -684,7 +960,7 @@
       const label = currentData.names[cls] || cls;
       return '<div class="palette-item' + (idx === state.paletteIndex ? " sel" : "")
         + '" data-idx="' + idx + '">'
-        + (tag && tag.status ? '<span class="tag-badge tag-' + tag.status + '">' + tag.status + "</span>" : "")
+        + (tag && tag.status ? '<span class="tag-badge tag-' + esc(tag.status) + '">' + esc(tag.status) + "</span>" : "")
         + "<span>" + esc(label) + "</span></div>";
     }).join("") : '<div class="empty">No matching class.</div>';
     Array.prototype.forEach.call($("palette-list").querySelectorAll("[data-idx]"), (el) => {
@@ -826,6 +1102,19 @@
     $("btn-help").addEventListener("click", () => { $("help-modal").hidden = false; });
     $("btn-help-close").addEventListener("click", () => { $("help-modal").hidden = true; });
     $("palette-trigger").addEventListener("click", openPalette);
+    $("search-trigger").addEventListener("click", openSearchModal);
+    $("btn-search-close").addEventListener("click", closeSearchModal);
+    $("btn-search-go").addEventListener("click", runGlobalSearch);
+    $("search-input").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); runGlobalSearch(); }
+      else if (event.key === "Escape") { closeSearchModal(); }
+    });
+    $("search-input").addEventListener("input", debounce(() => {
+      if ($("search-input").value.trim().length >= 2) runGlobalSearch();
+    }, 220));
+    $("search-modal").addEventListener("click", (event) => {
+      if (event.target === $("search-modal")) closeSearchModal();
+    });
     $("palette-input").addEventListener("input", () => {
       state.paletteIndex = 0;
       renderPalette($("palette-input").value);
@@ -839,6 +1128,9 @@
     $("palette-modal").addEventListener("click", (event) => {
       if (event.target === $("palette-modal")) closePalette();
     });
+    $("llm-modal").addEventListener("click", (event) => {
+      if (event.target === $("llm-modal")) $("llm-modal").hidden = true;
+    });
     $("help-modal").addEventListener("click", (event) => {
       if (event.target === $("help-modal")) $("help-modal").hidden = true;
     });
@@ -848,8 +1140,71 @@
     });
     $("btn-wrap").addEventListener("click", () => applyWrap(!state.wrap));
     $("btn-export").addEventListener("click", exportProject);
+    $("btn-hub").addEventListener("click", () => { initDesktopSession(); $("hub-modal").hidden = false; });
+    $("btn-hub-close").addEventListener("click", () => { $("hub-modal").hidden = true; });
+    $("hub-modal").addEventListener("click", (event) => {
+      if (event.target === $("hub-modal")) $("hub-modal").hidden = true;
+    });
+    $("btn-pick-file").addEventListener("click", () => pickNative("file"));
+    $("btn-pick-dir").addEventListener("click", () => pickNative("dir"));
+    $("btn-hub-open").addEventListener("click", () => openWorkspacePath($("hub-path").value.trim()));
+    $("btn-run-task").addEventListener("click", () => startUiTask());
+
+    const dz = $("dropzone");
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) uploadDroppedFile(f);
+    });
+
+    $("doctor-pill").addEventListener("click", () => openOpsModal(false));
+    $("btn-ops-close").addEventListener("click", () => { $("ops-modal").hidden = true; });
+    $("ops-modal").addEventListener("click", (event) => {
+      if (event.target === $("ops-modal")) $("ops-modal").hidden = true;
+    });
+    $("btn-doctor-refresh").addEventListener("click", () => openOpsModal(true));
+    $("btn-install-engines").addEventListener("click", () => {
+      $("ops-modal").hidden = true;
+      $("hub-modal").hidden = false;
+      startUiTask("engines_install");
+    });
+    $("btn-save-settings").addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            java_home: $("set-java-home").value.trim(),
+            engines_dir: $("set-engines-dir").value.trim(),
+            jobs: Number($("set-jobs").value || 0),
+            memory: $("set-memory").value.trim() || "2g",
+          }),
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error("save failed");
+        $("settings-status").textContent = "Saved";
+        openOpsModal(false);
+        refreshDoctorBadge();
+      } catch (err) { $("settings-status").textContent = "Error: " + err.message; }
+    });
+    $("btn-show-licenses").addEventListener("click", async () => {
+      const box = $("licenses-box");
+      if (!box.hidden) { box.hidden = true; return; }
+      try {
+        const res = await fetch("/api/licenses");
+        const data = await res.json();
+        box.textContent = data.text || "";
+        box.hidden = false;
+      } catch (err) { toast("Could not load licenses"); }
+    });
 
     document.addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "f") {
+        event.preventDefault(); openSearchModal(); return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault(); openPalette(); return;
       }
@@ -861,8 +1216,11 @@
       const typing = tag === "input" || tag === "textarea" || tag === "select";
       if (event.key === "Escape") {
         closePalette();
+        closeSearchModal();
         $("llm-modal").hidden = true;
         $("help-modal").hidden = true;
+        $("hub-modal").hidden = true;
+        $("ops-modal").hidden = true;
         return;
       }
       if (!typing && /^[1-4]$/.test(event.key)) {
@@ -901,4 +1259,5 @@
   bind();
   restoreLayout();
   loadTree();
+  initDesktopSession();
 })();

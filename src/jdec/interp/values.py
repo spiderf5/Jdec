@@ -190,17 +190,22 @@ def default_value(desc: str, heap: Heap):
 
 def make_model(name: str, heap: Heap):
     """A deterministic instance for the interfaces/classes we model."""
-    if name == "java/util/List" or name == "java/util/Collection":
+    if name in ("java/util/List", "java/util/Collection",
+                "java/util/ArrayList", "java/util/LinkedList"):
         return Obj("java/util/ArrayList", {"items": []})
-    if name == "java/util/Map":
+    if name in ("java/util/Map", "java/util/HashMap",
+                "java/util/LinkedHashMap", "java/util/TreeMap"):
         return Obj("java/util/HashMap", {"entries": {}})
-    if name == "java/util/Set":
+    if name in ("java/util/Set", "java/util/HashSet",
+                "java/util/LinkedHashSet", "java/util/TreeSet"):
         return Obj("java/util/LinkedHashSet", {"items": []})
+    if name in ("java/util/ArrayDeque", "java/util/Deque", "java/util/Queue"):
+        return Obj("java/util/ArrayDeque", {"items": []})
     if name == "java/nio/file/Path":
         return Obj(name, {"path": "/case/input"})
     if name == "java/lang/CharSequence":
         return heap.intern("")
-    if name == "java/lang/StringBuilder":
+    if name in ("java/lang/StringBuilder", "java/lang/StringBuffer"):
         return Obj(name, {"buf": ""})
     if name in ("java/lang/Runnable",):
         return Obj(name, {"body": None})
@@ -236,35 +241,49 @@ def as_int(v) -> int:
     raise Unsupported(f"expected an int, got {type(v).__name__}")
 
 
-def is_opaque(v) -> bool:
+def is_opaque(v, seen: set[int] | None = None) -> bool:
     if isinstance(v, Opaque):
         return True
+    if seen is None:
+        seen = set()
+    if isinstance(v, (Obj, Arr, list, tuple, dict)):
+        vid = id(v)
+        if vid in seen:
+            return False
+        seen.add(vid)
     if isinstance(v, Obj):
-        return any(is_opaque(x) for x in v.fields.values())
+        return any(is_opaque(x, seen) for x in v.fields.values())
     if isinstance(v, Arr):
-        return any(is_opaque(x) for x in v.items)
+        return any(is_opaque(x, seen) for x in v.items)
     if isinstance(v, (list, tuple)):
         # model collections keep their elements in a plain list field; without
         # this branch an Opaque inside a queue silently dodged the taint
         # check and produced a false DIFF
-        return any(is_opaque(x) for x in v)
+        return any(is_opaque(x, seen) for x in v)
     if isinstance(v, dict):
-        return any(is_opaque(x) for x in v.values())
+        return any(is_opaque(x, seen) for x in v.values())
     return False
 
 
-def is_run_opaque(v) -> bool:
+def is_run_opaque(v, seen: set[int] | None = None) -> bool:
     """Only the Opaques produced by *this* run poison a verdict."""
     if isinstance(v, Opaque):
         return v.epoch >= 1
+    if seen is None:
+        seen = set()
+    if isinstance(v, (Obj, Arr, list, tuple, dict)):
+        vid = id(v)
+        if vid in seen:
+            return False
+        seen.add(vid)
     if isinstance(v, Obj):
-        return any(is_run_opaque(x) for x in v.fields.values())
+        return any(is_run_opaque(x, seen) for x in v.fields.values())
     if isinstance(v, Arr):
-        return any(is_run_opaque(x) for x in v.items)
+        return any(is_run_opaque(x, seen) for x in v.items)
     if isinstance(v, (list, tuple)):
-        return any(is_run_opaque(x) for x in v)
+        return any(is_run_opaque(x, seen) for x in v)
     if isinstance(v, dict):
-        return any(is_run_opaque(x) for x in v.values())
+        return any(is_run_opaque(x, seen) for x in v.values())
     return False
 
 

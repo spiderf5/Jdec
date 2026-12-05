@@ -88,16 +88,13 @@ _DIFF = re.compile(r"^diff\s+: (\d+)\s*$", re.MULTILINE)
 
 
 def find_javac() -> str | None:
-    exe = shutil.which("javac")
-    if exe:
-        return exe
     home = os.environ.get("JAVA_HOME")
     if home:
         name = "javac.exe" if os.name == "nt" else "javac"
         cand = Path(home) / "bin" / name
         if cand.is_file():
             return str(cand)
-    return None
+    return shutil.which("javac")
 
 
 def compile_fixture(source: str, work: Path, tag: str) -> Path:

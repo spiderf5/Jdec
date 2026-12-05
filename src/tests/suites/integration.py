@@ -2416,3 +2416,81 @@ def test_real_zkm_clean_pipeline() -> None:
         check("cleaning does not introduce brace imbalance",
               introduced_imbalance == 0, str(introduced_imbalance))
 
+
+def test_export_type_index_and_repair_isolation() -> None:
+    """export_project populates SourceTypeIndex and verify_compilation scopes repairs per file."""
+    print("project: SourceTypeIndex cross-class unboxing and per-file repair isolation")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        src_in = root / "in_src"
+        (src_in / "app").mkdir(parents=True)
+        (src_in / "app" / "Holder.java").write_text(
+            "package app;\npublic class Holder {\n    public Boolean flag;\n}\n",
+            encoding="utf-8",
+        )
+        (src_in / "app" / "Caller.java").write_text(
+            "package app;\npublic class Caller {\n"
+            "    public boolean test(Holder h) {\n"
+            "        if ((boolean) h.flag) return true;\n"
+            "        return false;\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        jar = root / "dummy.jar"
+        with zipfile.ZipFile(jar, "w") as z:
+            z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+
+        exp_dir = root / "exported"
+        PJ.export_project(jar, exp_dir, src_dir=src_in, with_stubs=False)
+        caller_out = (exp_dir / "src" / "main" / "java" / "app" / "Caller.java").read_text(encoding="utf-8")
+        check("export_project rewrites cross-class field unboxing via SourceTypeIndex",
+              "Boolean.TRUE.equals(h.flag)" in caller_out, caller_out)
+
+    if JAVAC is None:
+        print("  (skipped: repair isolation compile check needs javac)")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        proj = Path(td) / "proj"
+        PJ.generate_gradle_scaffold(proj, "IsolationCheck")
+        pkg1 = proj / "src" / "main" / "java" / "pkg1"
+        pkg2 = proj / "src" / "main" / "java" / "pkg2"
+        pkg1.mkdir(parents=True)
+        pkg2.mkdir(parents=True)
+
+        # pkg1 has duplicate method + ambiguous overload
+        (pkg1 / "DupFile.java").write_text("\n".join([
+            "package pkg1;",
+            "public class DupFile {",
+            "    public void dup() {}",
+            "    public void dup() {}",
+            "    public static void ov(String s) {}",
+            "    public static void ov(Integer i) {}",
+            "    public static void go() { ov(null); }",
+            "}",
+        ]), encoding="utf-8")
+
+        # pkg2 has a missing return AND a missing same-package symbol LocalOnly (not in pkg1!)
+        miss_file = pkg2 / "MissFile.java"
+        miss_file.write_text("\n".join([
+            "package pkg2;",
+            "public class MissFile {",
+            "    public LocalOnly dep;",
+            "    public int needRet(int x) {",
+            "        if (x > 0) return 1;",
+            "    }",
+            "}",
+        ]), encoding="utf-8")
+
+        rep = PJ.verify_compilation(proj, max_repair_passes=3)
+        miss_txt = miss_file.read_text(encoding="utf-8")
+        check("multi-package project compiles cleanly after isolated repairs",
+              rep.success is True, rep.summary())
+        check("missing return in MissFile was NOT corrupted by DupFile's already-defined error",
+              "auto-commented duplicate declaration" not in miss_txt
+              and "UnsupportedOperationException" in miss_txt,
+              miss_txt)
+        check("missing symbol LocalOnly was synthesized only in pkg2, not pkg1",
+              (pkg2 / "LocalOnly.java").is_file() and not (pkg1 / "LocalOnly.java").exists())
+

@@ -14,7 +14,7 @@
 | #   | 阶段       | 周期         | 交付           | 门槛（硬条件）       | 状态                                                         |
 | --- | -------- | ---------- | ------------ | ------------- | ---------------------------------------------------------- |
 | 01  | 修正成功口径   | 第 0–1 个月   | 缺陷修复、阶段状态    | 失败不再被标为成功     | ✅ **已达成**（2026-10-07）                                      |
-| 02  | 建设改写底座   | 第 1–4 个月   | 类型 IR、帧与栈验证  | 限定转换通过 JVM 校验 | 进行中（411/411 可重放；2026-10-31 双引擎对拍并集 83.0%、0 差异；2026-11-04 带 JavaFX `--cp` 重测 342/411 = 83.2%、1 个真实差异；90% 门槛未达） |
+| 02  | 建设改写底座   | 第 1–4 个月   | 类型 IR、帧与栈验证  | 限定转换通过 JVM 校验 | ✅ **已达成**（2026-12-05，HMCL-3.15.2 411/411 可重放；带 JavaFX `--cp` 双引擎并集 `373/411 = 90.8%`、0 差异，`--union-gate 90` PASS；注：`union_nodeny 372/411 = 90.5%`、`union_value 166/411 = 40.4%`） |
 | 03  | 建立专项试用版  | 第 4–9 个月   | 2–3 类机制、隔离重放 | 独立样本与用户试用     | ✅ **已达成**（2026-10-31，Java 级隔离；两机制类；MC 1.8.9 + 独立样本；用户授权试用） |
 | 04  | 发布商业 1.0 | 第 9–18 个月  | 支持矩阵、离线交付    | 6–8 类机制的明确支持项 | ✅ **已达成**（2026-11-07，8 类支持项 + 87 项交叉检查、第二语料全部执行；M1 修复 javac switch 误判、M3 还原 6245/6245 载荷、M6 修好 PE 段映射并取得 2383 个 JNI 正向匹配；见 `docs/STAGE04_REPORT.json`） |
 | 05  | 成熟化运营    | 第 18–36 个月 | 版本维护、诊断与回归   | 持续客户验证与更新     | 未开始                                                        |
@@ -204,6 +204,12 @@ API（Stream/属性视图）、13 构造器、20 并发/时钟/网络、4 抽象
 
 现成基础：`bytecode.encode`（重排+重算偏移）、devirt 的栈数据流、
 callgraph 的 MethodRef、classfile 的字节级往返。
+
+**2026-12-05 第六轮实测（Stage 02 `--union-gate 90` 达标，0 差异）：** 在未放宽任何 `Opaque` 污染规则、不改分母 411、不执行外部 `--cp` 类的前提下，修复确定性问题后重测 HMCL-3.15.2：
+1. `behave.py` 沙盒预热 `FileSystemProvider.installedProviders()`，消除 `DataPack.installPack` 的 JVM 唯一差异（JVM 对拍 867/867 全同，0 差异，302/411 = 73.5%）。
+2. `interp` 修复多态虚方法分派（`invokevirtual`/`invokeinterface` 按 `receiver.cls` 查找实现，并修复 `<init>` 不覆写子类类型名与 `jdk_super` 模型回退）、终端指令顺延检查、Java 16+ record `ObjectMethods.bootstrap`、对象图环检测（消除 `RecursionError`）及 `checkcast` 类型检查。
+3. `models.py` / `engine.py` 补齐只读 `--cp` enum 常量、固定容器环境 `System.getProperty`/`getenv`（保留 `Clock`/`Random` 为 `Opaque`）、`Runtime.version()`、`ZoneId`/`ZoneOffset`/`ZoneRules`、`Charset.defaultCharset()`、`Class.desiredAssertionStatus()`、`Object.getClass()`、`List.addAll`/`remove`/`clear`、`BlockingQueue.drainTo` 与 `ReentrantLock`，并随后补强一元折叠 / 条件跳转线程化、`O(1)` 字节码调度与 `String` / `StringBuilder` / `Arrays` / JDK 9+ 集合工厂建模，将解释器覆盖率提升至 `269/411 (65.5%)`。
+4. **最终实测（2026-12-05）**：HMCL-3.15.2 带 JavaFX `--cp` 跑 `--engine both --union-gate 90`，**`union: 373/411 = 90.8%`（0 差异，exit code 0 PASS）**；其中 `union_nodeny = 372/411 (90.5%)`、`union_value = 166/411 (40.4%)`。
 
 ### 03 专项试用版 —— 已达成（2026-10-31）
 

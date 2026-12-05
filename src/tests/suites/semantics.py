@@ -2125,3 +2125,509 @@ def test_weak_engine_is_rescued() -> None:
     check("final result is still clean", rep.ok >= 10,
           f"ok={rep.ok} failed={rep.failed}")
 
+
+def test_interp_receiver_isolation_cp_hierarchy_and_models() -> None:
+    """Interp: per-side receiver isolation, read-only --cp supertype chains, Boolean/Deque models."""
+    print("interp: receiver isolation, read-only cp types, Boolean & ArrayDeque models")
+    from jdec.interp import diff as ID
+
+    if JAVAC is None:
+        print("  (skipped: needs javac)")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        dep_cls = _compile_java(root / "dep", {
+            "ext/Iface.java": "package ext;\npublic interface Iface {}\n",
+            "ext/Helper.java": (
+                "package ext;\n"
+                "public class Helper implements Iface {\n"
+                "    public static int externalOp() { return 42; }\n"
+                "}\n"
+            ),
+        })
+        dep_jar = _jar_from(dep_cls, root / "dep.jar")
+
+        # Compile app against dep_cls on classpath
+        app_src = root / "app_src"
+        app_cls = root / "app_cls"
+        app_src.mkdir()
+        app_cls.mkdir()
+        (app_src / "app").mkdir()
+        java_file = app_src / "app" / "Target.java"
+        java_file.write_text("""
+package app;
+import java.util.*;
+import ext.*;
+
+public final class Target extends Helper {
+    private int flag;
+
+    public int mutateInstance() {
+        int before = this.flag;
+        this.flag = 1;
+        return before;
+    }
+
+    public String checkModels(String s) {
+        boolean b = Boolean.parseBoolean("not_true");
+        boolean eq = Boolean.TRUE.equals(Boolean.valueOf("true"));
+        Deque<String> dq = new ArrayDeque<>();
+        dq.add(s);
+        return Boolean.FALSE.toString() + ":" + b + ":" + eq + ":" + dq.poll() + ":" + Collections.emptyList().isEmpty();
+    }
+
+    public int checkExternalTypeHierarchy() {
+        Target t = new Target();
+        return (t instanceof Iface && t instanceof Helper) ? 1 : 0;
+    }
+
+    public int callExternalMethod() {
+        return Helper.externalOp();
+    }
+}
+""", encoding="utf-8")
+        import subprocess as _sp
+        proc = _sp.run(
+            [JAVAC, "-cp", str(dep_cls), "-d", str(app_cls), str(java_file)],
+            capture_output=True, text=True, check=True,
+        )
+        _ = proc
+        app_jar = _jar_from(app_cls, root / "app.jar")
+
+        rows = [
+            ("app/Target", "mutateInstance", "()I"),
+            ("app/Target", "checkModels", "(Ljava/lang/String;)Ljava/lang/String;"),
+            ("app/Target", "checkExternalTypeHierarchy", "()I"),
+            ("app/Target", "callExternalMethod", "()I"),
+        ]
+        rep = ID.compare_rows(app_jar, app_jar, rows, trials=2, classpath=[dep_jar])
+        by_m = {r.row[1]: r for r in rep.rows}
+
+        check("per-side receiver isolation keeps identical mutating methods 'same'",
+              by_m["mutateInstance"].verdict == "same", by_m["mutateInstance"].describe())
+        check("Boolean constants, parseBoolean, valueOf and ArrayDeque execute cleanly",
+              by_m["checkModels"].verdict == "same", by_m["checkModels"].describe())
+        check("read-only --cp hierarchy resolves instanceof across dependency jar",
+              by_m["checkExternalTypeHierarchy"].verdict == "same",
+              by_m["checkExternalTypeHierarchy"].describe())
+        check("negative control: unmodelled --cp method call is never executed (stays inconclusive)",
+              by_m["callExternalMethod"].verdict == "inconclusive",
+              by_m["callExternalMethod"].describe())
+
+
+def test_devirt_discovers_renamed_pool_class() -> None:
+    """RESEARCH: devirt.scan_jar_code_pool discovers obfuscated 2D opcode tables beyond CodePool/Program."""
+    print("devirt: descriptor-based auto-discovery for renamed VM pool classes")
+    from jdec import devirt as BVM
+
+    if JAVAC is None:
+        print("  (skipped: needs javac)")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cls_dir = _compile_java(root / "src", {
+            "x/y/Z.java": """
+                package x.y;
+                public final class Z {
+                    public static final int[][] F0 = { { 1, 2, 3 } };
+                    public static final Object[][] F1 = { { "ok" } };
+                }
+            """,
+        })
+        jar = _jar_from(cls_dir, root / "obf_vm.jar")
+        pool, stats = BVM.BVMDevirtualizer.scan_jar_code_pool_ex(jar)
+        check("renamed VM pool x/y/Z is discovered via static 2D table descriptors",
+              0 in pool and pool[0].code == [1, 2, 3] and pool[0].constants == ["ok"],
+              f"pool={pool} stats={stats}")
+
+
+def test_interp_cp_enum_metadata() -> None:
+    """Read-only --cp enum constants (.values/.valueOf/.ordinal/singleton getstatic)."""
+    print("interp: read-only --cp enum constants and os.pathsep classpath splitting")
+    if JAVAC is None:
+        print("  (skipped: needs javac)")
+        return
+    import os as _os
+    import subprocess as _sp
+    from jdec.interp import diff as ID
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        dep_cls = _compile_java(root / "dep_src", {
+            "dep/Color.java": """
+                package dep;
+                public enum Color {
+                    RED, GREEN, BLUE;
+                    public int extraMethod() { return 42; }
+                }
+            """,
+        })
+        dep_jar = _jar_from(dep_cls, root / "dep.jar")
+        app_src = root / "app_src" / "app"
+        app_src.mkdir(parents=True)
+        app_java = app_src / "UseEnum.java"
+        app_java.write_text("""
+package app;
+import dep.Color;
+public class UseEnum {
+    public static int checkEnum() {
+        Color[] vals = Color.values();
+        Color g = Color.valueOf("GREEN");
+        return (g == Color.GREEN && g == vals[1] && vals.length == 3
+                && Color.BLUE.name().equals("BLUE") && Color.BLUE.ordinal() == 2) ? 1 : 0;
+    }
+    public static String badValueOf() {
+        return Color.valueOf("NOT_A_COLOR").name();
+    }
+    public static int externalMethodStillOpaque() {
+        return Color.RED.extraMethod();
+    }
+}
+""", encoding="utf-8")
+        app_cls = root / "app_cls"
+        app_cls.mkdir()
+        _sp.run([JAVAC, "-cp", str(dep_cls), "-d", str(app_cls), str(app_java)],
+                capture_output=True, text=True, check=True)
+        app_jar = _jar_from(app_cls, root / "app.jar")
+
+        joined_cp = [f"{dep_jar}{_os.pathsep}{dep_jar}"]
+        rows = [
+            ("app/UseEnum", "checkEnum", "()I"),
+            ("app/UseEnum", "badValueOf", "()Ljava/lang/String;"),
+            ("app/UseEnum", "externalMethodStillOpaque", "()I"),
+        ]
+        rep = ID.compare_rows(app_jar, app_jar, rows, trials=1, classpath=joined_cp)
+        by_m = {r.row[1]: r for r in rep.rows}
+        check("checkEnum evaluates deterministically via read-only --cp enum metadata",
+              by_m["checkEnum"].verdict == "same" and by_m["checkEnum"].evidence == "value",
+              by_m["checkEnum"].describe())
+        check("invalid enum valueOf throws deterministic IllegalArgumentException",
+              by_m["badValueOf"].verdict == "same" and by_m["badValueOf"].evidence == "throw",
+              by_m["badValueOf"].describe())
+        check("negative control: unmodelled method on --cp enum stays inconclusive",
+              by_m["externalMethodStillOpaque"].verdict == "inconclusive",
+              by_m["externalMethodStillOpaque"].describe())
+
+
+def test_interp_stage02_models_and_dispatch() -> None:
+    """Interpreter: virtual dispatch, terminal athrow, cycles, records & sandbox JDK models."""
+    print("interp: virtual dispatch, terminal athrow, cycle guards, records & JDK models")
+    from jdec.interp import diff as ID
+    from jdec.interp.values import Obj, Opaque, is_opaque, is_run_opaque
+
+    # 1. Pure-Python cyclic graph safety for taint detection and value comparison
+    cyc_obj = Obj("demo/Node", {})
+    cyc_list: list = [cyc_obj]
+    cyc_list.append(cyc_list)
+    cyc_dict: dict = {"self": cyc_obj}
+    cyc_dict["nested"] = cyc_dict
+    cyc_obj.fields["list"] = cyc_list
+    cyc_obj.fields["dict"] = cyc_dict
+    check("is_opaque handles cyclic object graphs without RecursionError",
+          is_opaque(cyc_obj) is False)
+    check("is_run_opaque handles cyclic object graphs without RecursionError",
+          is_run_opaque(cyc_obj) is False)
+    check("_same_value handles cyclic lists and dicts without RecursionError",
+          ID._same_value(cyc_obj, cyc_obj, {}) is True)
+    tainted = Obj("demo/Node", {})
+    tainted.fields["self"] = tainted
+    tainted.fields["clock"] = Opaque("call:clock", 1, 1)
+    check("cyclic graph with nested Opaque still reports tainted",
+          is_opaque(tainted) is True and is_run_opaque(tainted) is True)
+
+    if JAVAC is None:
+        print("  (skipped javac fixtures: needs javac)")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cls_dir = _compile_java(root / "src", {
+            "demo/Iface.java": """
+                package demo;
+                public interface Iface {
+                    boolean isNull();
+                }
+            """,
+            "demo/SubList.java": """
+                package demo;
+                import java.util.ArrayList;
+                public class SubList extends ArrayList<String> implements Iface {
+                    private final boolean emptyMarker;
+                    public SubList(boolean marker) {
+                        this.emptyMarker = marker;
+                    }
+                    @Override
+                    public boolean isNull() {
+                        return emptyMarker;
+                    }
+                }
+            """,
+            "demo/InnerEnum.java": """
+                package demo;
+                public enum InnerEnum {
+                    ALPHA, BETA;
+                }
+            """,
+            "demo/Suite.java": """
+                package demo;
+                import java.nio.charset.Charset;
+                import java.time.ZoneOffset;
+                import java.util.Arrays;
+                import java.util.List;
+                import java.util.concurrent.LinkedBlockingQueue;
+                import java.util.concurrent.locks.ReentrantLock;
+
+                public final class Suite {
+                    public static int virtualAndListOps() {
+                        Iface itf = new SubList(false);
+                        SubList sl = (SubList) itf;
+                        sl.addAll(Arrays.asList("x", "y", "z"));
+                        String removed = sl.remove(1);
+                        boolean rmObj = sl.remove("x");
+                        int afterSize = sl.size();
+                        sl.clear();
+                        return (!itf.isNull() && "y".equals(removed) && rmObj
+                                && afterSize == 1 && sl.isEmpty()
+                                && "SubList".equals(sl.getClass().getSimpleName())) ? 1 : 0;
+                    }
+
+                    public static void terminalAthrow(int x) {
+                        if (x >= 0) {
+                            throw new IllegalArgumentException("bad");
+                        }
+                        throw new IllegalStateException("neg");
+                    }
+
+                    public static String deterministicJdkModels() {
+                        String os = System.getProperty("os.name");
+                        String fallback = System.getProperty("jdec.unset.prop", "defval");
+                        int feat = Runtime.version().feature();
+                        int zoneSec = ZoneOffset.UTC.getTotalSeconds();
+                        String cs = Charset.defaultCharset().name();
+                        boolean asrt = Suite.class.desiredAssertionStatus();
+                        ReentrantLock lk = new ReentrantLock();
+                        lk.lock();
+                        lk.unlock();
+                        LinkedBlockingQueue<String> q = new LinkedBlockingQueue<>();
+                        q.offer("a");
+                        q.offer("b");
+                        List<String> out = new SubList(true);
+                        int drained = q.drainTo(out);
+                        return os + "|" + fallback + "|" + feat + "|" + zoneSec
+                                + "|" + cs + "|" + asrt + "|" + drained + "|"
+                                + InnerEnum.BETA.name() + ":" + InnerEnum.BETA.ordinal();
+                    }
+
+                    public static long negativeClockOpaque() {
+                        return System.currentTimeMillis();
+                    }
+                }
+            """,
+        })
+        jar = _jar_from(cls_dir, root / "suite.jar")
+        rows = [
+            ("demo/Suite", "virtualAndListOps", "()I"),
+            ("demo/Suite", "terminalAthrow", "(I)V"),
+            ("demo/Suite", "deterministicJdkModels", "()Ljava/lang/String;"),
+            ("demo/Suite", "negativeClockOpaque", "()J"),
+        ]
+        rep = ID.compare_rows(jar, jar, rows, trials=2)
+        by_m = {r.row[1]: r for r in rep.rows}
+        check("polymorphic virtual dispatch + ArrayList subclass ops judge 'same' value",
+              by_m["virtualAndListOps"].verdict == "same"
+              and by_m["virtualAndListOps"].evidence == "value",
+              by_m["virtualAndListOps"].describe())
+        check("terminal athrow executes cleanly without 'fell off the end' error",
+              by_m["terminalAthrow"].verdict == "same"
+              and by_m["terminalAthrow"].evidence == "throw",
+              by_m["terminalAthrow"].describe())
+        check("deterministic sandbox JDK models + inner enum evaluate cleanly",
+              by_m["deterministicJdkModels"].verdict == "same"
+              and by_m["deterministicJdkModels"].evidence == "value",
+              by_m["deterministicJdkModels"].describe())
+        check("negative control: System.currentTimeMillis remains Opaque / inconclusive",
+              by_m["negativeClockOpaque"].verdict == "inconclusive",
+              by_m["negativeClockOpaque"].describe())
+
+        # Java 16+ record ObjectMethods.bootstrap test (conditional on javac version >= 16)
+        import subprocess as _sp
+        ver_proc = _sp.run([JAVAC, "-version"], capture_output=True, text=True)
+        ver_text = (ver_proc.stdout or "") + (ver_proc.stderr or "")
+        major = 0
+        for tok in ver_text.replace(".", " ").split():
+            if tok.isdigit():
+                major = int(tok)
+                break
+        if major >= 16:
+            rec_dir = _compile_java(root / "rec_src", {
+                "demo/Pair.java": """
+                    package demo;
+                    public record Pair(int id, String label) {}
+                """,
+                "demo/UseRecord.java": """
+                    package demo;
+                    public final class UseRecord {
+                        public static String checkRecord() {
+                            Pair a = new Pair(7, "hi");
+                            Pair b = new Pair(7, "hi");
+                            Pair c = new Pair(8, "bye");
+                            if (!a.equals(b) || a.equals(c)) return "eq-fail";
+                            if (a.hashCode() != b.hashCode()) return "hash-fail";
+                            return a.toString();
+                        }
+                        public static String opaqueRecordToString() {
+                            Pair p = new Pair(1, String.valueOf(System.nanoTime()));
+                            return p.toString();
+                        }
+                    }
+                """,
+            })
+            rec_jar = _jar_from(rec_dir, root / "rec.jar")
+            rec_rep = ID.compare_rows(
+                rec_jar, rec_jar,
+                [
+                    ("demo/UseRecord", "checkRecord", "()Ljava/lang/String;"),
+                    ("demo/UseRecord", "opaqueRecordToString", "()Ljava/lang/String;"),
+                ],
+                trials=1,
+            )
+            by_r = {r.row[1]: r for r in rec_rep.rows}
+            check("Java record ObjectMethods equals/hashCode/toString execute cleanly",
+                  by_r["checkRecord"].verdict == "same"
+                  and by_r["checkRecord"].evidence == "value",
+                  by_r["checkRecord"].describe())
+            check("negative control: record carrying Opaque component stays inconclusive",
+                  by_r["opaqueRecordToString"].verdict == "inconclusive",
+                  by_r["opaqueRecordToString"].describe())
+
+
+def test_ir_unary_fold_branch_thread_and_modern_jdk() -> None:
+    """IR unary folding, same-local predicates, conditional jump threading & rich JDK models."""
+    print("ir/interp: unary constant fold, conditional threading, reasons fix & String/Arrays/Map models")
+    from jdec import bytecode as BC
+    from jdec.ir import assemble as ASM, transforms as TR, reasons as RS
+    from jdec.interp import diff as ID
+
+    # 1. IR unary fold + same-local predicate fix + conditional jump threading + replay check
+    def _assemble_and_check(insns_bytes: bytes, *, expect_rewrite: int):
+        # Raw code bytes checked straight through optimize + reasons.replay
+        prog = ASM.Program.parse(insns_bytes, [])
+        counts = TR.optimize(prog, None)
+        code, handlers = prog.assemble()
+        violations = RS.replay(prog.original_code, prog.original_handlers,
+                               prog.journal, code, handlers, cf=None)
+        check("reasons.replay accepts all new IR edits with 0 violations",
+              not violations, str([v.describe() for v in violations]))
+        check("IR optimize performed expected edits",
+              counts.get("total", 0) >= expect_rewrite, str(counts))
+        return code, counts
+
+    # bipush 10; ineg; i2b; istore_1; iload_1; iload_1; if_icmpeq +6; iconst_0; ireturn; iconst_1; ireturn
+    raw_pred = bytes([
+        0x10, 10,        # 0: bipush 10
+        0x74,            # 2: ineg -> -10
+        0x91,            # 3: i2b  -> -10
+        0x3C,            # 4: istore_1
+        0x1B,            # 5: iload_1
+        0x1B,            # 6: iload_1
+        0x9F, 0x00, 0x05,# 7: if_icmpeq -> 12
+        0x03,            # 10: iconst_0
+        0xAC,            # 11: ireturn
+        0x04,            # 12: iconst_1
+        0xAC,            # 13: ireturn
+    ])
+    out_pred, cnt_pred = _assemble_and_check(raw_pred, expect_rewrite=3)
+    dec_pred = BC.decode(out_pred)
+    check("unary fold reduces bipush 10; ineg; i2b to single bipush -10",
+          any(ins.op == 0x10 and (ins.arg - 0x100 if ins.arg > 0x7F else ins.arg) == -10
+              for ins in dec_pred),
+          str(dec_pred))
+    check("same-local iload; iload; if_icmpeq + dead branch are eliminated",
+          cnt_pred["predicates"] >= 1 and cnt_pred["dead"] >= 1, str(cnt_pred))
+
+    # iload_1; ifeq +5 -> (goto +5 -> iconst_1; ireturn); iconst_0; ireturn
+    raw_thread = bytes([
+        0x1B,            # 0: iload_1
+        0x99, 0x00, 0x05,# 1: ifeq -> 6
+        0x03,            # 4: iconst_0
+        0xAC,            # 5: ireturn
+        0xA7, 0x00, 0x05,# 6: goto -> 11
+        0x03,            # 9: iconst_0 (dead)
+        0xAC,            # 10: ireturn (dead)
+        0x04,            # 11: iconst_1
+        0xAC,            # 12: ireturn
+    ])
+    _out_th, cnt_th = _assemble_and_check(raw_thread, expect_rewrite=2)
+    check("conditional branch threading eliminates intermediate goto trampoline",
+          cnt_th["threaded"] >= 1, str(cnt_th))
+
+    if JAVAC is None:
+        print("  (skipped javac fixture: needs javac)")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cls_dir = _compile_java(root / "src", {
+            "demo/ModernJdk.java": """
+                package demo;
+                import java.util.*;
+
+                public final class ModernJdk {
+                    public static String stringAndBuilder() {
+                        String ch = String.valueOf('A');
+                        String joined = String.join("-", List.of("x", "y"));
+                        String fmt = String.format("%s:%02d", "n", 7);
+                        StringBuilder sb = new StringBuilder("hello world");
+                        sb.delete(5, 6);
+                        sb.insert(5, "_");
+                        sb.replace(0, 5, "HI");
+                        sb.deleteCharAt(sb.length() - 1);
+                        return ch + "|" + joined + "|" + fmt + "|" + sb.toString() + "|" + sb.substring(0, 2);
+                    }
+
+                    public static int collectionsAndArrays() {
+                        int[] a = new int[]{1, 2};
+                        int[] b = Arrays.copyOf(a, 4);
+                        Arrays.fill(b, 2, 4, 9);
+                        int[] c = Arrays.copyOfRange(b, 1, 3);
+                        Map<String, String> m = new HashMap<>(Map.of("k1", "v1"));
+                        m.putIfAbsent("k1", "other");
+                        String got = m.computeIfAbsent("k2", k -> "gen_" + k);
+                        Set<String> s = Set.of("a", "b");
+                        int hit = 0;
+                        for (Map.Entry<String, String> e : m.entrySet()) {
+                            if ("k2".equals(e.getKey()) && "gen_k2".equals(e.getValue())) hit++;
+                        }
+                        return (b.length == 4 && b[3] == 9 && c.length == 2 && c[1] == 9
+                                && "v1".equals(m.get("k1")) && "gen_k2".equals(got)
+                                && s.contains("b") && hit == 1 && !Arrays.equals(a, b)) ? 1 : 0;
+                    }
+
+                    public static String negativeFormatOpaque() {
+                        return String.format("%s", String.valueOf(System.nanoTime()));
+                    }
+                }
+            """,
+        })
+        jar = _jar_from(cls_dir, root / "modern.jar")
+        rows = [
+            ("demo/ModernJdk", "stringAndBuilder", "()Ljava/lang/String;"),
+            ("demo/ModernJdk", "collectionsAndArrays", "()I"),
+            ("demo/ModernJdk", "negativeFormatOpaque", "()Ljava/lang/String;"),
+        ]
+        rep = ID.compare_rows(jar, jar, rows, trials=1)
+        by_m = {r.row[1]: r for r in rep.rows}
+        check("String.valueOf(char), String.join, String.format & StringBuilder mutate cleanly",
+              by_m["stringAndBuilder"].verdict == "same"
+              and by_m["stringAndBuilder"].evidence == "value",
+              by_m["stringAndBuilder"].describe())
+        check("Arrays.copyOf/fill/equals, List/Set/Map.of, computeIfAbsent & Entry judge 'same'",
+              by_m["collectionsAndArrays"].verdict == "same"
+              and by_m["collectionsAndArrays"].evidence == "value",
+              by_m["collectionsAndArrays"].describe())
+        check("negative control: String.format with Opaque arg stays inconclusive",
+              by_m["negativeFormatOpaque"].verdict == "inconclusive",
+              by_m["negativeFormatOpaque"].describe())
+

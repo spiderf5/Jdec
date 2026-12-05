@@ -1,13 +1,13 @@
-"""Native-library triage: extract shipped libs and read their PE / ELF export tables.
+"""Native-library triage: extract shipped libs and read PE / ELF / Mach-O export tables.
 
 jdec 的字节码侧到此为止（native 方法体不在 class 文件里），这个模块把
-"711 个方法在 DLL/.so 里"变成可执行的下一步：提取库、列出 JNI 导出符号、
+"711 个方法在 DLL/.so/.dylib 里"变成可执行的下一步：提取库、列出 JNI 导出符号、
 识别静态注册与 RegisterNatives 动态注册表，输出给 Ghidra/IDA 分析师的任务清单。
 只解析、不执行目标代码——与 jdec 其余部分同一纪律。
 
-PE 与 ELF 解析均为纯 struct 的最小实现（PE 导出表/段表 RVA 映射、ELF .dynsym/.dynstr
-与 PT_DYNAMIC 程序头后备解析、二进制 JNINativeMethod 结构体定位），无第三方依赖。
-Mach-O 库只提取不解析，报告里说明。
+PE、ELF 与 Mach-O 解析均为纯 struct 的最小实现（PE 导出表/段表 RVA 映射、ELF
+.dynsym/.dynstr 与 PT_DYNAMIC 程序头后备解析、Mach-O 32/64/FAT LC_SYMTAB 与
+LC_DYLD_EXPORTS_TRIE 导出树、二进制 JNINativeMethod 结构体定位），无第三方依赖。
 """
 
 from __future__ import annotations
@@ -24,6 +24,18 @@ NATIVE_EXTS = (".dll", ".so", ".dylib", ".jnilib")
 # Characters Windows refuses in a path component; none of them are legal in a
 # library filename anyway, so replacing them cannot collide with a real entry.
 _UNSAFE_SEG = re.compile(r'[<>:"|?*\x00-\x1f]')
+
+_ASCII_RUN_CACHE: dict[int, re.Pattern[bytes]] = {}
+_JNI_WS = r"[ \t\r\n]*"
+_JNI_STR = r"""["']([^"']+)["']"""
+_RX_JNI_CLS = re.compile("FindClass" + _JNI_WS + r"[(](?:[^,]+," + _JNI_WS + ")?" + _JNI_STR + _JNI_WS + r"[)]")
+_RX_JNI_MID = re.compile(r"(?:GetMethodID|GetStaticMethodID)" + _JNI_WS + r"[(](?:[^,]+," + _JNI_WS + r"){1,2}" + _JNI_STR + _JNI_WS + "," + _JNI_WS + _JNI_STR + _JNI_WS + r"[)]")
+_RX_JNI_FID = re.compile(r"(?:GetFieldID|GetStaticFieldID)" + _JNI_WS + r"[(](?:[^,]+," + _JNI_WS + r"){1,2}" + _JNI_STR + _JNI_WS + "," + _JNI_WS + _JNI_STR + _JNI_WS + r"[)]")
+_RX_JNI_CALL = re.compile(r"Call(?:Static)?(?:Object|Boolean|Byte|Char|Short|Int|Long|Float|Double|Void)Method" + _JNI_WS + r"[(](?:[^,]+," + _JNI_WS + r"){1,2}([A-Za-z0-9_]+)")
+_RX_REG_STRUCT = re.compile(r"[{]" + _JNI_WS + _JNI_STR + _JNI_WS + "," + _JNI_WS + _JNI_STR + _JNI_WS + "," + _JNI_WS + r"([^,}]+)[}]")
+_RX_BINARY_JNI_DESC = re.compile(rb"[(][A-Za-z0-9_$/;[]*[)][A-Za-z0-9_$/;[]+")
+_RX_JNI_SIG = re.compile(r"^\([A-Za-z0-9_$/;\[]*\)[A-Za-z0-9_$/;\[]+$")
+_RX_JNI_NAME = re.compile(r"^[a-zA-Z_$][a-zA-Z0-9_$]*$|^(?:<init>|<clinit>)$")
 
 
 @dataclass
@@ -46,34 +58,121 @@ class NativeLib:
     source: str = ""
 
 
+def _jni_escape(text: str, *, slash_to_underscore: bool = True) -> str:
+    """Escape a class, method, or parameter slice per the JNI specification."""
+    out: list[str] = []
+    for ch in text:
+        if ch == "_":
+            out.append("_1")
+        elif ch == ";":
+            out.append("_2")
+        elif ch == "[":
+            out.append("_3")
+        elif slash_to_underscore and ch == "/":
+            out.append("_")
+        elif ord(ch) > 127:
+            out.append(f"_0{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _jni_mangle(cls: str, meth: str, desc: str | None = None) -> str:
+    """Build the short or overloaded (`__<params>`) JNI C symbol name."""
+    base = f"Java_{_jni_escape(cls)}_{_jni_escape(meth, slash_to_underscore=False)}"
+    if desc is None or "(" not in desc or ")" not in desc:
+        return base
+    params = desc[desc.index("(") + 1:desc.index(")")]
+    return f"{base}__{_jni_escape(params)}"
+
+
 @dataclass
 class Triage:
     libs: list[NativeLib]
     # java-side native declarations from the jar: (class, method)
     native_decl: list[tuple[str, str]] = field(default_factory=list)
+    # optional descriptors preserved alongside native_decl: (class, method, desc)
+    native_decl_sigs: list[tuple[str, str, str]] = field(default_factory=list)
     # classes whose bytes could not be parsed: "0 native methods" is not the
     # same answer as "we could not look"
     unreadable_classes: int = 0
 
+    def _decl_entries(self) -> list[tuple[str, str, str | None]]:
+        if self.native_decl_sigs:
+            return [(c, m, d) for c, m, d in self.native_decl_sigs]
+        return [(c, m, None) for c, m in self.native_decl]
+
+    def _overload_counts(self) -> dict[tuple[str, str], int]:
+        counts: dict[tuple[str, str], int] = {}
+        for cls, meth, _ in self._decl_entries():
+            counts[(cls, meth)] = counts.get((cls, meth), 0) + 1
+        return counts
+
     def matched_static(self) -> set[str]:
-        """JNI-exported symbol names that correspond to declared methods."""
-        want = set()
-        for cls, meth in self.native_decl:
-            jni = "Java_" + cls.replace("/", ".").replace("_", "_1").replace(".", "_") \
-                  + "_" + meth.replace("_", "_1")
-            want.add(jni)
-        return want & set().union(*[set(l.jni_exports) for l in self.libs]) if self.libs else set()
+        """JNI-exported symbol names that correspond to declared methods (short or overloaded)."""
+        if not self.libs:
+            return set()
+        exported = set().union(*[set(l.jni_exports) for l in self.libs])
+        want: set[str] = set()
+        overloads = self._overload_counts()
+        for cls, meth, desc in self._decl_entries():
+            short_sym = _jni_mangle(cls, meth)
+            if desc is not None:
+                long_sym = _jni_mangle(cls, meth, desc)
+                if long_sym in exported:
+                    want.add(long_sym)
+                    continue
+                if overloads.get((cls, meth), 1) == 1 and short_sym in exported:
+                    want.add(short_sym)
+            elif short_sym in exported:
+                want.add(short_sym)
+            else:
+                prefix = short_sym + "__"
+                want.update(s for s in exported if s.startswith(prefix))
+        return want
+
+    def matched_static_details(self) -> list[dict]:
+        """Detailed static JNI bindings including descriptor/overload metadata."""
+        out: list[dict] = []
+        overloads = self._overload_counts()
+        lib_sets = [(lib.name, set(lib.jni_exports)) for lib in self.libs]
+        for cls, meth, desc in self._decl_entries():
+            short_sym = _jni_mangle(cls, meth)
+            long_sym = _jni_mangle(cls, meth, desc) if desc is not None else None
+            for lib_name, exps in lib_sets:
+                if long_sym and long_sym in exps:
+                    out.append({
+                        "class": cls, "method": meth, "desc": desc,
+                        "symbol": long_sym, "lib": lib_name, "overloaded": True,
+                    })
+                    break
+                if (desc is None or overloads.get((cls, meth), 1) == 1) and short_sym in exps:
+                    out.append({
+                        "class": cls, "method": meth, "desc": desc,
+                        "symbol": short_sym, "lib": lib_name, "overloaded": False,
+                    })
+                    break
+        return out
 
     def matched_dynamic(self) -> list[dict]:
-        """Dynamically registered methods that match declared native methods."""
+        """Dynamically registered methods that match declared native methods (with descriptor gating)."""
         out = []
+        decls = self._decl_entries()
         for lib in self.libs:
             for dm in lib.dynamic_methods:
                 mname = dm.get("name")
-                for cls, meth in self.native_decl:
-                    if meth == mname:
-                        out.append({"class": cls, "method": meth, "sig": dm.get("sig"), "lib": lib.name, "func": dm.get("func")})
-                        break
+                dsig = dm.get("sig")
+                for cls, meth, desc in decls:
+                    if meth != mname:
+                        continue
+                    if desc is not None and dsig and desc != dsig:
+                        continue
+                    out.append({
+                        "class": cls, "method": meth, "sig": dsig,
+                        "lib": lib.name, "func": dm.get("func"),
+                        "sig_matched": (desc is not None and dsig == desc),
+                    })
+                    break
         return out
 
 
@@ -387,12 +486,191 @@ def parse_elf_exports(data: bytes) -> list[str]:
         return []
 
 
+_MACHO_THIN_MAGICS: dict[bytes, tuple[bool, str]] = {
+    b"\xce\xfa\xed\xfe": (False, "<"),
+    b"\xfe\xed\xfa\xce": (False, ">"),
+    b"\xcf\xfa\xed\xfe": (True, "<"),
+    b"\xfe\xed\xfa\xcf": (True, ">"),
+}
+_MACHO_FAT_MAGICS = (
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+)
+
+
+def _macho_thin_slices(data: bytes) -> list[bytes]:
+    """Return Mach-O thin slices from a thin or Universal FAT binary."""
+    if len(data) < 28:
+        return []
+    head = data[:4]
+    if head in _MACHO_THIN_MAGICS:
+        return [data]
+    if head not in _MACHO_FAT_MAGICS:
+        return []
+    endian = ">" if head in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") else "<"
+    is_fat64 = head in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+    nfat = struct.unpack_from(endian + "I", data, 4)[0]
+    # Note: Java .class starts with CAFEBABE + u2 minor + u2 major (>=45); checking
+    # nfat bounds + verifying slice magics disambiguates FAT Mach-O reliably.
+    if not (1 <= nfat <= 32):
+        return []
+    arch_sz = 32 if is_fat64 else 20
+    if 8 + nfat * arch_sz > len(data):
+        return []
+    slices: list[bytes] = []
+    for i in range(nfat):
+        off_rec = 8 + i * arch_sz
+        if is_fat64:
+            offset, size = struct.unpack_from(endian + "QQ", data, off_rec + 8)
+        else:
+            offset, size = struct.unpack_from(endian + "II", data, off_rec + 8)
+        if offset >= 8 and size >= 28 and offset + size <= len(data):
+            sl = data[offset:offset + size]
+            if sl[:4] in _MACHO_THIN_MAGICS:
+                slices.append(sl)
+    return slices
+
+
+def _read_uleb128(data: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    end = len(data)
+    while pos < end and shift < 64:
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+    raise ValueError("truncated ULEB128")
+
+
+def _walk_macho_export_trie(trie: bytes) -> list[str]:
+    """Traverse a Mach-O LC_DYLD_EXPORTS_TRIE / LC_DYLD_INFO export trie."""
+    if not trie:
+        return []
+    out: list[str] = []
+    seen_nodes: set[int] = set()
+    stack: list[tuple[int, str]] = [(0, "")]
+    try:
+        while stack:
+            off, prefix = stack.pop()
+            if off >= len(trie) or off in seen_nodes:
+                continue
+            seen_nodes.add(off)
+            term_sz, p = _read_uleb128(trie, off)
+            if term_sz > 0 and prefix:
+                out.append(prefix[1:] if prefix.startswith("_") else prefix)
+            child_pos = p + term_sz
+            if child_pos >= len(trie):
+                continue
+            child_count = trie[child_pos]
+            cur = child_pos + 1
+            children: list[tuple[int, str]] = []
+            for _ in range(child_count):
+                nul = trie.find(b"\x00", cur)
+                if nul < 0:
+                    return out
+                edge = trie[cur:nul].decode("ascii", errors="replace")
+                child_off, cur = _read_uleb128(trie, nul + 1)
+                children.append((child_off, prefix + edge))
+            stack.extend(reversed(children))
+    except (ValueError, IndexError):
+        return out
+    return out
+
+
+def _parse_macho_thin(data: bytes) -> tuple[list[str], list[tuple[int, int, int]]]:
+    """Parse symbols and (vmaddr, filesize, fileoff) segments of one thin Mach-O image."""
+    spec = _MACHO_THIN_MAGICS.get(data[:4])
+    if spec is None:
+        return [], []
+    is_64, endian = spec
+    hdr_sz = 32 if is_64 else 28
+    if len(data) < hdr_sz:
+        return [], []
+    ncmds, sizeofcmds = struct.unpack_from(endian + "II", data, 16)
+    cmd_end = min(len(data), hdr_sz + sizeofcmds)
+    pos = hdr_sz
+    segments: list[tuple[int, int, int]] = []
+    exports: list[str] = []
+    seen_sym: set[str] = set()
+
+    def _add_sym(sym: str) -> None:
+        clean = sym[1:] if sym.startswith("_") else sym
+        if clean and clean not in seen_sym:
+            seen_sym.add(clean)
+            exports.append(clean)
+
+    for _ in range(ncmds):
+        if pos + 8 > cmd_end:
+            break
+        cmd, cmdsize = struct.unpack_from(endian + "II", data, pos)
+        if cmdsize < 8 or pos + cmdsize > cmd_end:
+            break
+        if cmd == 0x01 and not is_64 and cmdsize >= 40:  # LC_SEGMENT
+            vmaddr, _vmsz, fileoff, filesize = struct.unpack_from(endian + "IIII", data, pos + 24)
+            if filesize > 0:
+                segments.append((vmaddr, filesize, fileoff))
+        elif cmd == 0x19 and is_64 and cmdsize >= 56:  # LC_SEGMENT_64
+            vmaddr, _vmsz, fileoff, filesize = struct.unpack_from(endian + "QQQQ", data, pos + 24)
+            if filesize > 0:
+                segments.append((vmaddr, filesize, fileoff))
+        elif cmd in (0x22, 0x80000022) and cmdsize >= 48:  # LC_DYLD_INFO(_ONLY)
+            exp_off, exp_sz = struct.unpack_from(endian + "II", data, pos + 40)
+            if exp_off and exp_sz and exp_off + exp_sz <= len(data):
+                for s in _walk_macho_export_trie(data[exp_off:exp_off + exp_sz]):
+                    _add_sym(s)
+        elif cmd == 0x80000033 and cmdsize >= 16:  # LC_DYLD_EXPORTS_TRIE
+            dataoff, datasize = struct.unpack_from(endian + "II", data, pos + 8)
+            if dataoff and datasize and dataoff + datasize <= len(data):
+                for s in _walk_macho_export_trie(data[dataoff:dataoff + datasize]):
+                    _add_sym(s)
+        elif cmd == 0x02 and cmdsize >= 24:  # LC_SYMTAB
+            symoff, nsyms, stroff, strsize = struct.unpack_from(endian + "IIII", data, pos + 8)
+            nlist_fmt = endian + ("IBBHQ" if is_64 else "IBBHI")
+            nlist_sz = 16 if is_64 else 12
+            str_limit = min(len(data), stroff + strsize)
+            for i in range(min(nsyms, 65536)):
+                s_off = symoff + i * nlist_sz
+                if s_off + nlist_sz > len(data):
+                    break
+                n_strx, n_type, _n_sect, _n_desc, _n_value = struct.unpack_from(nlist_fmt, data, s_off)
+                # External defined section symbol (not N_STAB debug, N_EXT=0x01, N_SECT=0x0E)
+                if (n_type & 0xE0) == 0 and (n_type & 0x01) and (n_type & 0x0E) == 0x0E:
+                    ptr = stroff + n_strx
+                    if stroff <= ptr < str_limit:
+                        nul = data.find(b"\x00", ptr, str_limit)
+                        if nul > ptr:
+                            _add_sym(data[ptr:nul].decode("ascii", errors="replace"))
+        pos += cmdsize
+    return exports, segments
+
+
+def parse_macho_exports(data: bytes) -> list[str]:
+    """Exported symbol names of a Mach-O (.dylib/.jnilib) binary (32/64-bit & FAT)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for sl in _macho_thin_slices(data):
+        syms, _ = _parse_macho_thin(sl)
+        for s in syms:
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+    return out
+
+
 def write_ghidra_annotation_script(tri: Triage, out_file: Path) -> Path:
     """Generate a ready-to-run Ghidra GUI Python script to annotate JNI functions."""
-    mappings = []
-    for cls, meth in tri.native_decl:
-        jni_name = "Java_" + cls.replace("/", ".").replace("_", "_1").replace(".", "_") + "_" + meth.replace("_", "_1")
-        mappings.append((jni_name, cls, meth))
+    mappings: list[tuple[str, str, str]] = []
+    for cls, meth, desc in tri._decl_entries():
+        mappings.append((_jni_mangle(cls, meth), cls, meth))
+        if desc is not None:
+            mappings.append((_jni_mangle(cls, meth, desc), cls, meth))
+    # Deduplicate keeping first entry per symbol name
+    dedup = dict.fromkeys((jni, cls, meth) for jni, cls, meth in mappings)
 
     code = [
         "# Ghidra GUI script generated by jdec (native triage)",
@@ -400,7 +678,7 @@ def write_ghidra_annotation_script(tri: Triage, out_file: Path) -> Path:
         "",
         "JNI_BINDINGS = {",
     ]
-    for jni, cls, meth in sorted(mappings):
+    for jni, cls, meth in sorted(dedup):
         code.append(f'    "{jni}": ("{cls}", "{meth}"),')
     code += [
         "}",
@@ -429,18 +707,17 @@ def write_ghidra_annotation_script(tri: Triage, out_file: Path) -> Path:
 
 def scan_strings(data: bytes, min_len: int = 5, limit: int = 4000) -> list[str]:
     """ASCII printable runs; the cheapest cross-check against Java-side constants."""
-    out, cur = [], bytearray()
-    for b in data:
-        if 32 <= b < 127:
-            cur.append(b)
-        else:
-            if len(cur) >= min_len:
-                out.append(cur.decode("ascii"))
-                if len(out) >= limit:
-                    break
-            cur.clear()
-    if len(cur) >= min_len and len(out) < limit:
-        out.append(cur.decode("ascii"))
+    if min_len < 1 or limit <= 0 or not data:
+        return []
+    rx = _ASCII_RUN_CACHE.get(min_len)
+    if rx is None:
+        rx = re.compile(rb"[\x20-\x7e]{%d,}" % min_len)
+        _ASCII_RUN_CACHE[min_len] = rx
+    out: list[str] = []
+    for m in rx.finditer(data):
+        out.append(m.group(0).decode("ascii"))
+        if len(out) >= limit:
+            break
     return out
 
 
@@ -451,8 +728,9 @@ def detect_format(data: bytes) -> str:
         return "PE"
     if data[:4] == b"\x7fELF":
         return "ELF"
-    if data[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf",
-                    b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"):
+    if data[:4] in _MACHO_THIN_MAGICS:
+        return "Mach-O"
+    if data[:4] in _MACHO_FAT_MAGICS and _macho_thin_slices(data):
         return "Mach-O"
     return "unknown"
 
@@ -472,51 +750,48 @@ def _safe_member_name(name: str) -> str:
     return "/".join(segments) or Path(name).name
 
 
-def extract_libs(jar: Path, out_dir: Path) -> list[tuple[str, bytes, str]]:
-    """Extract native libraries, returning (jar entry, bytes, on-disk rel).
+def _iter_extracted_libs(jar: Path, out_dir: Path):
+    """Stream native libraries one entry at a time, yielding (jar entry, bytes, on-disk rel).
 
     The on-disk name is de-duplicated case-insensitively: a jar that ships the
     same basename for several architectures used to overwrite all but the last
     file, so the report described one library and the extraction kept another.
     """
-    with zipfile.ZipFile(jar) as zf:
-        found = [(n, zf.read(n)) for n in zf.namelist()
-                 if n.lower().endswith(NATIVE_EXTS)]
     out_dir.mkdir(parents=True, exist_ok=True)
     used: set[str] = set()
-    out: list[tuple[str, bytes, str]] = []
-    for name, data in found:
-        rel = _safe_member_name(name)
-        stem, suffix = os.path.splitext(rel)
-        candidate, n = rel, 2
-        while candidate.lower() in used:
-            candidate = f"{stem}~{n}{suffix}"
-            n += 1
-        used.add(candidate.lower())
-        dest = out_dir / candidate
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        out.append((name, data, candidate))
-    return out
+    with zipfile.ZipFile(jar) as zf:
+        for name in zf.namelist():
+            if not name.lower().endswith(NATIVE_EXTS):
+                continue
+            data = zf.read(name)
+            rel = _safe_member_name(name)
+            stem, suffix = os.path.splitext(rel)
+            candidate, n = rel, 2
+            while candidate.lower() in used:
+                candidate = f"{stem}~{n}{suffix}"
+                n += 1
+            used.add(candidate.lower())
+            dest = out_dir / candidate
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            yield (name, data, candidate)
+
+
+def extract_libs(jar: Path, out_dir: Path) -> list[tuple[str, bytes, str]]:
+    """Extract native libraries, returning (jar entry, bytes, on-disk rel)."""
+    return list(_iter_extracted_libs(jar, out_dir))
 
 
 def scan_reverse_jni_c(c_text: str, func_name: str = "") -> list[dict]:
     """Scan decompiled C text for calls to JNIEnv APIs interacting with JVM."""
     out = []
-    _WS = "[ \t\r\n]*"
-    _STR = '["\']([^"\']+)["\']'
-    rx_cls = re.compile('FindClass' + _WS + '[(](?:[^,]+,[ \t\r\n]*)?' + _STR + _WS + '[)]')
-    rx_mid = re.compile('(?:GetMethodID|GetStaticMethodID)' + _WS + '[(](?:[^,]+,[ \t\r\n]*){1,2}' + _STR + _WS + ',' + _WS + _STR + _WS + '[)]')
-    rx_fid = re.compile('(?:GetFieldID|GetStaticFieldID)' + _WS + '[(](?:[^,]+,[ \t\r\n]*){1,2}' + _STR + _WS + ',' + _WS + _STR + _WS + '[)]')
-    rx_call = re.compile('Call(?:Static)?(?:Object|Boolean|Byte|Char|Short|Int|Long|Float|Double|Void)Method' + _WS + '[(](?:[^,]+,[ \t\r\n]*){1,2}([A-Za-z0-9_]+)')
-
-    for m in rx_cls.finditer(c_text):
+    for m in _RX_JNI_CLS.finditer(c_text):
         out.append({"type": "FindClass", "class": m.group(1), "function": func_name})
-    for m in rx_mid.finditer(c_text):
+    for m in _RX_JNI_MID.finditer(c_text):
         out.append({"type": "GetMethodID", "method": m.group(1), "sig": m.group(2), "function": func_name})
-    for m in rx_fid.finditer(c_text):
+    for m in _RX_JNI_FID.finditer(c_text):
         out.append({"type": "GetFieldID", "field": m.group(1), "sig": m.group(2), "function": func_name})
-    for m in rx_call.finditer(c_text):
+    for m in _RX_JNI_CALL.finditer(c_text):
         out.append({"type": "CallMethod", "mid_var": m.group(1), "function": func_name})
     return out
 
@@ -524,10 +799,7 @@ def scan_reverse_jni_c(c_text: str, func_name: str = "") -> list[dict]:
 def scan_register_natives_c(c_text: str, func_name: str = "") -> list[dict]:
     """Extract JNINativeMethod registrations from decompiled C code."""
     out = []
-    _WS = "[ \t\r\n]*"
-    _STR = '["\']([^"\']+)["\']'
-    rx_struct = re.compile('[{]' + _WS + _STR + _WS + ',' + _WS + _STR + _WS + ',' + _WS + '([^,}]+)[}]')
-    for m in rx_struct.finditer(c_text):
+    for m in _RX_REG_STRUCT.finditer(c_text):
         name = m.group(1)
         sig = m.group(2)
         raw_fn = m.group(3).strip()
@@ -543,9 +815,8 @@ def scan_register_natives_c(c_text: str, func_name: str = "") -> list[dict]:
 def scan_binary_jni_descriptors(data: bytes) -> list[dict]:
     """Scan raw binary for candidate JNI descriptor signatures."""
     out = []
-    rx_desc = re.compile(b"[(][A-Za-z0-9_$/;[]*[)][A-Za-z0-9_$/;[]+")
     seen = set()
-    for m in rx_desc.finditer(data):
+    for m in _RX_BINARY_JNI_DESC.finditer(data):
         raw = m.group(0)
         if len(raw) < 3 or raw in seen:
             continue
@@ -617,6 +888,17 @@ def scan_binary_register_natives(data: bytes, fmt: str = "auto") -> list[dict]:
                 segments.append((va, vsz, raw))  # Support relative RVA arrays
         except Exception:
             return []
+    elif fmt == "Mach-O":
+        slices = _macho_thin_slices(data)
+        if not slices:
+            return []
+        sl = slices[0]
+        spec = _MACHO_THIN_MAGICS.get(sl[:4])
+        if spec is None:
+            return []
+        is_64, endian = spec
+        _, segments = _parse_macho_thin(sl)
+        data = sl
     else:
         return []
 
@@ -643,9 +925,6 @@ def scan_binary_register_natives(data: bytes, fmt: str = "auto") -> list[dict]:
                 return None
         return None
 
-    rx_sig = re.compile(r"^\([A-Za-z0-9_$/;\[]*\)[A-Za-z0-9_$/;\[]+$")
-    rx_name = re.compile(r"^[a-zA-Z_$][a-zA-Z0-9_$]*$|^(?:<init>|<clinit>)$")
-
     step = 8 if is_64 else 4
     struct_sz = 24 if is_64 else 12
     unpack_fmt = endian + ("QQQ" if is_64 else "III")
@@ -668,9 +947,9 @@ def scan_binary_register_natives(data: bytes, fmt: str = "auto") -> list[dict]:
             if not name_ptr or not sig_ptr or not fn_ptr:
                 continue
             sig_str = read_c_str(sig_ptr)
-            if sig_str and rx_sig.match(sig_str):
+            if sig_str and _RX_JNI_SIG.match(sig_str):
                 name_str = read_c_str(name_ptr)
-                if name_str and rx_name.match(name_str):
+                if name_str and _RX_JNI_NAME.match(name_str):
                     key = (name_str, sig_str)
                     if key not in seen_methods:
                         seen_methods.add(key)
@@ -687,28 +966,18 @@ def scan_binary_register_natives(data: bytes, fmt: str = "auto") -> list[dict]:
 def triage_raw(path: Path, out_dir: Path) -> Triage:
     """Triage a single raw PE/ELF file (e.g. a DLL dumped by engines/frida)."""
     data = path.read_bytes()
-    tri = Triage(libs=[])
-    lib = NativeLib(name=path.name, size=len(data), format=detect_format(data))
-    if lib.format == "PE":
-        lib.exports = parse_pe_exports(data)
-        lib.jni_exports = [s for s in lib.exports
-                           if s.startswith("Java_") or s.startswith("JNI_On")]
-    elif lib.format == "ELF":
-        lib.exports = parse_elf_exports(data)
-        lib.jni_exports = [s for s in lib.exports
-                           if s.startswith("Java_") or s.startswith("JNI_On")]
-    else:
-        lib.error = "PE / ELF 以外的格式仅提取不解析"
-    lib.strings = scan_strings(data)
-    lib.dynamic_methods = scan_binary_register_natives(data, lib.format) + scan_binary_jni_descriptors(data)
-    tri.libs.append(lib)
+    lib = _lib_from_bytes(
+        path.name, data, "",
+        unknown_error="PE / ELF 以外的格式仅提取不解析",
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / path.name).write_bytes(data)
-    return tri
+    return Triage(libs=[lib])
 
 
 def _lib_from_bytes(name: str, data: bytes, rel: str,
-                    source: str = "") -> NativeLib:
+                    source: str = "",
+                    unknown_error: str = "PE / ELF 以外的格式仅提取不解析（Mach-O 待补）") -> NativeLib:
     """Parse one extracted library into a NativeLib."""
     lib = NativeLib(name=Path(name).name, size=len(data),
                     format=detect_format(data), rel=rel)
@@ -721,8 +990,12 @@ def _lib_from_bytes(name: str, data: bytes, rel: str,
         lib.exports = parse_elf_exports(data)
         lib.jni_exports = [s for s in lib.exports
                            if s.startswith("Java_") or s.startswith("JNI_On")]
+    elif lib.format == "Mach-O":
+        lib.exports = parse_macho_exports(data)
+        lib.jni_exports = [s for s in lib.exports
+                           if s.startswith("Java_") or s.startswith("JNI_On")]
     else:
-        lib.error = "PE / ELF 以外的格式仅提取不解析（Mach-O 待补）"
+        lib.error = unknown_error
     lib.strings = scan_strings(data)
     lib.dynamic_methods = (scan_binary_register_natives(data, lib.format)
                            + scan_binary_jni_descriptors(data))
@@ -749,11 +1022,10 @@ def _external_libs(paths: list[Path], out_dir: Path) -> list[NativeLib]:
                                        path.name, source=path.name))
             continue
         try:
-            extracted = extract_libs(path, out_dir)
+            for name, data, rel in _iter_extracted_libs(path, out_dir):
+                out.append(_lib_from_bytes(name, data, rel, source=path.name))
         except (OSError, zipfile.BadZipFile):
             continue
-        for name, data, rel in extracted:
-            out.append(_lib_from_bytes(name, data, rel, source=path.name))
     return out
 
 
@@ -767,7 +1039,7 @@ def triage(jar: Path, out_dir: Path, collect_decl=True,
     from . import classfile as CF       # 延迟导入：仅 jar 路径才付出解析成本
 
     tri = Triage(libs=[])
-    for name, data, rel in extract_libs(jar, out_dir):
+    for name, data, rel in _iter_extracted_libs(jar, out_dir):
         tri.libs.append(_lib_from_bytes(name, data, rel))
     if extra_libs:
         add_libs(tri, extra_libs, out_dir)
@@ -783,7 +1055,10 @@ def triage(jar: Path, out_dir: Path, collect_decl=True,
                     continue
                 for m in cf.methods:
                     if m.access_flags & 0x0100:
-                        tri.native_decl.append((cf.name, cf.utf8(m.name_index)))
+                        mname = cf.utf8(m.name_index)
+                        mdesc = cf.utf8(m.descriptor_index)
+                        tri.native_decl.append((cf.name, mname))
+                        tri.native_decl_sigs.append((cf.name, mname, mdesc))
     return tri
 
 
@@ -825,9 +1100,11 @@ def decompile_libs(tri: Triage, out_dir: Path, ghidra_home: Path,
 def write_report(tri: Triage, jar_name: str, out: Path, decompiled_info: dict | None = None) -> None:
     static = tri.matched_static()
     dyn_matched = tri.matched_dynamic()
-    dynamic_only = [(c, m) for c, m in tri.native_decl
-                    if "Java_" + c.replace("/", ".").replace("_", "_1")
-                    .replace(".", "_") + "_" + m.replace("_", "_1") not in static]
+    dynamic_only = [
+        (c, m) for c, m, d in tri._decl_entries()
+        if _jni_mangle(c, m) not in static
+        and (d is None or _jni_mangle(c, m, d) not in static)
+    ]
     lines = [f"# native-library triage — {jar_name}", ""]
     lines += [f"- shipped libraries: {len(tri.libs)}",
               f"- java-side native declarations: {len(tri.native_decl)} "
@@ -904,7 +1181,7 @@ def write_report(tri: Triage, jar_name: str, out: Path, decompiled_info: dict | 
     lines += ["## next steps for a Ghidra/IDA analyst", ""]
     if tri.libs:
         lines += ["1. load the extracted libraries from this output directory"]
-    if any(not lib.jni_exports and lib.format == "PE" for lib in tri.libs):
+    if any(not lib.jni_exports and lib.format in ("PE", "ELF", "Mach-O") for lib in tri.libs):
         lines += ["2. no Java_* exports but Java side declares natives → "
                   "methods are registered dynamically: start at `JNI_OnLoad`, "
                   "find `RegisterNatives` calls to recover the method↔function map"]

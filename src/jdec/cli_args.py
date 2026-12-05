@@ -161,6 +161,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="write a machine-readable bundle/engine report")
     se.set_defaults(handler="cmd_engines")
 
+    sdoc = sub.add_parser(
+        "doctor",
+        help="diagnose JDK, decompiler engines, Ghidra, and cache setup")
+    sdoc.add_argument("--engines-dir", default=argparse.SUPPRESS,
+                      help="engines directory to inspect "
+                           "(default: JDEC_ENGINES_DIR / cache / repo)")
+    sdoc.add_argument("--verify-engines", action="store_true",
+                      help="verify bundled engine jar SHA1 hashes against lockfile")
+    sdoc.add_argument("--json", nargs="?", const="-", default=None, metavar="PATH",
+                      help="write diagnostics as JSON (stdout if omitted or '-')")
+    sdoc.set_defaults(handler="cmd_doctor")
+
     ss = sub.add_parser("strings",
                         help="dump string constants (survives most obfuscation)")
     ss.add_argument("input")
@@ -390,10 +402,23 @@ def build_parser() -> argparse.ArgumentParser:
     sw = sub.add_parser("web",
                         help="launch lightweight local web workbench for "
                              "interactive multi-engine review & triage")
-    sw.add_argument("input", help="decompiled output directory or jar path")
-    sw.add_argument("--port", type=int, default=8080, help="HTTP server port")
+    sw.add_argument("input", nargs="?", default=None,
+                    help="decompiled output directory or jar path (optional: opens hub when omitted)")
+    sw.add_argument("--port", type=int, default=8080, help="HTTP server port (default: 8080)")
     sw.add_argument("--no-browser", action="store_true", help="do not auto-open browser")
+    sw.add_argument("--app", action="store_true",
+                    help="open in a standalone Edge/Chrome desktop window")
     sw.set_defaults(handler="cmd_web")
+
+    sgui = sub.add_parser("gui",
+                          help="launch desktop GUI workbench (standalone window, file picker, task runner)")
+    sgui.add_argument("input", nargs="?", default=None,
+                      help="optional jar or decompiled workspace directory")
+    sgui.add_argument("--port", type=int, default=0, help="HTTP port (default: auto)")
+    sgui.add_argument("--no-browser", action="store_true", help="do not auto-open window/browser")
+    sgui.add_argument("--browser", action="store_true",
+                      help="open in system default browser instead of chromeless app window")
+    sgui.set_defaults(handler="cmd_gui")
 
     sren = sub.add_parser("rename",
                           help="semantic identifier recovery & LLM prompt export")
@@ -470,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
                             help="output workspace directory (default: <input>_auto)")
         parser.add_argument("--mc-version", default=None, help="Minecraft version (e.g. 1.20.4, 1.8.9)")
         parser.add_argument("--mapping-set", default="auto",
-                            choices=["auto", "mojang", "yarn", "mcp", "official-srg", "none"],
+                            choices=["auto", "mojang", "yarn", "mcp", "official-srg", "forge-srg", "none"],
                             help="mapping set for deobfuscation (default: auto)")
         parser.add_argument("--mappings", default=None, help="custom mapping file (proguard/tiny/tsrg)")
         parser.add_argument("--no-deflat", action="store_true", help="skip control flow unflattening")

@@ -251,11 +251,14 @@ class Program:
         """Change a branch target and record the semantic justification."""
         ins = self.insns[self.index_of(pc)]
         before = [InsnSnap.of(ins)]
-        ins.arg = new_target - ins.pc
-        if ins.op == 0xA7 and not -32768 <= ins.arg <= 32767:
+        offset = new_target - ins.pc
+        if ins.op == 0xA7 and not -32768 <= offset <= 32767:
             ins.op, ins.length = 0xC8, 5
         elif ins.op == 0xC8:
             ins.length = 5
+        elif ins.op != 0xA7 and not -32768 <= offset <= 32767:
+            raise FrameError(f"conditional branch offset {offset} out of s16 range")
+        ins.arg = offset
         self._record((0, kind, evidence), before, [ins])
 
     def set_handlers(self, handlers: list, *, kind: str, **evidence) -> None:

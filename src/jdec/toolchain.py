@@ -34,15 +34,22 @@ _MISSING_JAVA = "java not found: set JAVA_HOME to a JDK or put java on PATH"
 def default_engines_dir() -> Path:
     """Where downloaded engine jars and generated agents live.
 
-    A source checkout keeps the engine cache at ``<repo>/engines`` — outside
-    ``src/``, because it is downloaded tooling, not package content. An
-    installed wheel must never write to ``site-packages/engines`` (shared,
-    read-only and unversioned), so it uses the per-user cache instead.
+    Priority outside a source checkout: user setting -> bundled desktop engines
+    (when frozen beside Jdec.exe) -> per-user cache directory.
     """
+    from . import config as CFG
     pkg = Path(__file__).resolve().parent
     repo_root = pkg.parent.parent
-    if (repo_root / "jdec.py").is_file() or (repo_root / ".git").is_dir():
+    if not getattr(sys, "frozen", False) and (
+        (repo_root / "jdec.py").is_file() or (repo_root / ".git").is_dir()
+    ):
         return repo_root / "engines"
+    cfg_dir = CFG.load_settings().get("engines_dir")
+    if cfg_dir:
+        return Path(cfg_dir)
+    bundled = CFG.bundled_engines_dir()
+    if bundled is not None:
+        return bundled
     if os.name == "nt":
         base = Path(os.environ.get("LOCALAPPDATA")
                     or (Path.home() / "AppData" / "Local"))

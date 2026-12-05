@@ -11,11 +11,16 @@
   <header class="appbar">
     <div class="brand"><span class="brand-mark">jdec</span><span class="brand-name">workbench</span></div>
     <div class="target-pill" id="target-summary">Loading target</div>
+    <button class="btn-ghost" id="btn-hub" title="Open JAR / Workspace or Run Pipeline">Open / Run</button>
     <button class="palette-trigger" id="palette-trigger" title="Jump to a class (Ctrl+K)">
       <span>Jump to class</span><kbd>Ctrl</kbd><kbd>K</kbd>
     </button>
+    <button class="palette-trigger" id="search-trigger" title="Search code &amp; strings (Ctrl+Shift+F)">
+      <span>Search code</span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd>
+    </button>
     <div class="appbar-spacer"></div>
     <div class="appbar-stats" id="appbar-stats"></div>
+    <button class="env-pill" id="doctor-pill" title="Environment Doctor, Settings & Licenses">ENV: ...</button>
     <button class="btn" id="btn-export">Export IDE Project</button>
     <button class="icon-btn" id="btn-help" title="Keyboard shortcuts (F1)">?</button>
   </header>
@@ -179,9 +184,22 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="search-modal" hidden>
+  <div class="modal wide">
+    <div class="modal-head"><span>Search Code &amp; Strings</span><button class="icon-btn" id="btn-search-close">&times;</button></div>
+    <div class="search-bar-row">
+      <input id="search-input" class="palette-input" style="flex:1; margin:0;" placeholder="Find identifier, URL, SQL, literal or regex across classes..." spellcheck="false">
+      <label class="search-opt"><input type="checkbox" id="search-regex"> Regex</label>
+      <button class="btn" id="btn-search-go">Search</button>
+    </div>
+    <div class="search-meta-bar muted" id="search-meta">Type at least 2 characters or press Enter.</div>
+    <div class="palette-list" id="search-list"></div>
+  </div>
+</div>
+
 <div class="modal-backdrop" id="llm-modal" hidden>
   <div class="modal wide">
-    <div class="modal-head"><span>AI Semantic Rename</span><button class="icon-btn" id="btn-llm-close">?</button></div>
+    <div class="modal-head"><span>AI Semantic Rename</span><button class="icon-btn" id="btn-llm-close">&times;</button></div>
     <div class="modal-body">
       <div class="row"><span class="muted" id="llm-meta"></span></div>
       <textarea id="llm-prompt" class="prompt-text" readonly></textarea>
@@ -192,9 +210,10 @@
 
 <div class="modal-backdrop" id="help-modal" hidden>
   <div class="modal">
-    <div class="modal-head"><span>Keyboard shortcuts</span><button class="icon-btn" id="btn-help-close">?</button></div>
+    <div class="modal-head"><span>Keyboard shortcuts</span><button class="icon-btn" id="btn-help-close">&times;</button></div>
     <div class="modal-body shortcuts">
       <div><kbd>Ctrl</kbd><kbd>K</kbd><span>Jump to class</span></div>
+      <div><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd><span>Search code &amp; strings</span></div>
       <div><kbd>F1</kbd><span>This help</span></div>
       <div><kbd>Esc</kbd><span>Close overlay</span></div>
       <div><kbd>Ctrl</kbd><kbd>S</kbd><span>Save note</span></div>
@@ -202,6 +221,131 @@
       <div><kbd>2</kbd><span>Engine diff</span></div>
       <div><kbd>3</kbd><span>Bytecode</span></div>
       <div><kbd>4</kbd><span>Audit</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="hub-modal" hidden>
+  <div class="modal xwide">
+    <div class="modal-head"><span>Open Archive / Run Analysis Pipeline</span><button class="icon-btn" id="btn-hub-close">&times;</button></div>
+    <div class="modal-body hub-grid">
+      <section class="hub-col">
+        <div class="card-title">1. Target Selection</div>
+        <div class="dropzone" id="dropzone">
+          <div class="dropzone-title">Drop a .jar / .class file here</div>
+          <div class="muted">or pick directly from disk without copying</div>
+          <div class="row" style="justify-content:center; margin-top:10px;">
+            <button class="btn" id="btn-pick-file">Browse JAR / Class</button>
+            <button class="btn-ghost" id="btn-pick-dir">Browse Workspace Dir</button>
+          </div>
+        </div>
+        <label class="field-label" for="hub-path">TARGET PATH (LOCAL FILE OR DIRECTORY)</label>
+        <div class="row">
+          <input id="hub-path" class="search-input" style="flex:1" placeholder="C:\path\to\app.jar or C:\path\to\app_out" spellcheck="false">
+          <button class="btn-ghost" id="btn-hub-open">Open Only</button>
+        </div>
+        <div class="card-title" style="margin-top:14px;">Recent Targets</div>
+        <div class="recent-list" id="recent-list"><div class="muted">No recent targets yet.</div></div>
+      </section>
+      <section class="hub-col">
+        <div class="card-title">2. Task &amp; Pipeline Runner</div>
+        <div class="form-row">
+          <label class="field-label" for="task-kind">ACTION</label>
+          <select id="task-kind" class="ctrl-input">
+            <option value="auto" selected>Auto Pipeline (Probe + Deflat + Decompile + Analyze + Natives)</option>
+            <option value="decompile">Multi-Engine Decompile (CFR + Vineflower + Procyon)</option>
+            <option value="probe">Fast Jar Probe (No Decompiling)</option>
+            <option value="verify">JVM Verify Gate (-Xverify:all)</option>
+            <option value="ircheck">IR Byte-Exact Roundtrip Check</option>
+          </select>
+        </div>
+        <div class="form-grid2">
+          <div>
+            <label class="field-label" for="task-mapping">MAPPING SET</label>
+            <select id="task-mapping" class="ctrl-input">
+              <option value="auto" selected>auto</option>
+              <option value="mojang">mojang</option>
+              <option value="yarn">yarn</option>
+              <option value="mcp">mcp</option>
+              <option value="official-srg">official-srg</option>
+              <option value="forge-srg">forge-srg</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="task-mc-ver">MC VERSION (OPTIONAL)</label>
+            <input id="task-mc-ver" class="ctrl-input" placeholder="e.g. 1.20.4" spellcheck="false">
+          </div>
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="task-cp">EXTRA CLASSPATH (OPTIONAL)</label>
+          <input id="task-cp" class="ctrl-input" placeholder="jar1;jar2 or directory of dependencies" spellcheck="false">
+        </div>
+        <div class="check-grid">
+          <label><input type="checkbox" id="opt-deflat" checked> Control-flow deflat</label>
+          <label><input type="checkbox" id="opt-natives" checked> Native triage</label>
+          <label><input type="checkbox" id="opt-analyze" checked> Behavioral analysis</label>
+          <label><input type="checkbox" id="opt-export"> Export Gradle project</label>
+          <label><input type="checkbox" id="opt-replay"> Sandbox replay (executes jar)</label>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn" id="btn-run-task">Run Task</button>
+          <span class="muted" id="task-status">idle</span>
+        </div>
+        <pre class="task-log" id="task-log">Ready. Select a target JAR or directory, then click Open Only or Run Task.</pre>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="ops-modal" hidden>
+  <div class="modal wide">
+    <div class="modal-head"><span>Environment Doctor, Settings &amp; Support</span><button class="icon-btn" id="btn-ops-close">&times;</button></div>
+    <div class="modal-body">
+      <div class="ops-grid">
+        <section class="card">
+          <div class="card-title">Toolchain &amp; Engines Health</div>
+          <dl class="kv" id="doctor-kv"><dt>Status</dt><dd>Checking...</dd></dl>
+          <div class="row" style="margin-top:10px;">
+            <button class="btn" id="btn-doctor-refresh">Re-check (SHA1)</button>
+            <button class="btn-ghost" id="btn-install-engines">Install / Repair Engines</button>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-title">Runtime Settings (Persisted Locally)</div>
+          <label class="field-label" for="set-java-home">CUSTOM JAVA_HOME (EMPTY = AUTO / BUNDLED)</label>
+          <input id="set-java-home" class="ctrl-input" placeholder="D:\java21" spellcheck="false">
+          <label class="field-label" for="set-engines-dir">ENGINES DIRECTORY (EMPTY = DEFAULT)</label>
+          <input id="set-engines-dir" class="ctrl-input" placeholder="Auto cache or bundled" spellcheck="false">
+          <div class="form-grid2">
+            <div>
+              <label class="field-label" for="set-jobs">PARALLEL JOBS (0=AUTO)</label>
+              <input id="set-jobs" type="number" min="0" class="ctrl-input" value="0">
+            </div>
+            <div>
+              <label class="field-label" for="set-memory">JVM HEAP</label>
+              <input id="set-memory" class="ctrl-input" value="2g" spellcheck="false">
+            </div>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <button class="btn" id="btn-save-settings">Save Settings</button>
+            <span class="muted" id="settings-status"></span>
+          </div>
+        </section>
+      </div>
+      <section class="card" style="margin-top:10px;">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <div class="card-title" style="margin-bottom:2px;">Commercial Support &amp; Third-Party Notices</div>
+            <div class="muted">Offline-first: zero telemetry uploaded. Export diagnostics ZIP for issue reports.</div>
+          </div>
+          <div class="row">
+            <a class="btn-ghost" href="/api/diagnostics/export" id="btn-diag-export" download>Export Diagnostics (.zip)</a>
+            <button class="btn-ghost" id="btn-show-licenses">View Licenses</button>
+          </div>
+        </div>
+        <pre id="licenses-box" class="task-log" hidden></pre>
+      </section>
     </div>
   </div>
 </div>

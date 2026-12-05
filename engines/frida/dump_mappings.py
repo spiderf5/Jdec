@@ -24,12 +24,33 @@ Events:
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-import frida
+
+def _memdump_path(out_arg: str, module_name: str) -> Path:
+    """Resolve a traversal-safe memdump path inside `--out`'s parent directory."""
+    safe_name = Path(module_name.replace("\\", "/")).name or "module.bin"
+    base_dir = Path(out_arg).resolve().parent
+    return base_dir / f"memdump_{safe_name}"
+
+
+def _terminate_pid(pid: int) -> None:
+    if sys.platform == "win32":
+        try:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                           capture_output=True, timeout=10)
+        except Exception:
+            pass
+    else:
+        import signal
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
 
 
 def main() -> int:
@@ -81,6 +102,12 @@ def main() -> int:
         print(f"[info] classpath spliced from {args.cp_file} "
               f"({len(cp)} chars, {cp.count(';') + 1} entries)", file=sys.stderr)
 
+    try:
+        import frida
+    except ImportError as exc:
+        print(f"error: frida Python package not installed ({exc})", file=sys.stderr)
+        return 2
+
     script_src = Path(args.script).read_text(encoding="utf-8")
     rows: list[dict] = []
     memchunks: dict[int, bytes] = {}
@@ -107,7 +134,8 @@ def main() -> int:
                 for off, chunk in memchunks.items():
                     end = min(off + len(chunk), total)
                     buf[off:end] = chunk[: end - off]
-                out_path = Path("memdump_" + p["name"])
+                out_path = _memdump_path(args.out, p["name"])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_bytes(bytes(buf))
                 print(f"[info] memory dump written: {out_path.resolve()} "
                       f"({total} bytes, runtime base {p['base']})",
@@ -142,122 +170,115 @@ def main() -> int:
         return sum(1 for r in rows if r.get("type") == "regnatives")
 
     attempts = max(1, args.retries + 1)
+    dump_dir = Path(args.out).resolve().parent
     for attempt in range(1, attempts + 1):
         start_rows = reg_rows()
-        stdout_file = None
-        stdout_thread = None
-        popen = subprocess.Popen(
-            [args.java] + java_args,
-            stdout=(open(args.stdout_markers, "w", encoding="utf-8")
-                    if args.stdout_markers else None))
-        pids.add(popen.pid)
-        if args.attach_delay > 0:
-            print(f"[info] waiting {args.attach_delay}s before attach "
-                  f"(agent OnLoad window)", file=sys.stderr)
-            time.sleep(args.attach_delay)
-        instrument(popen.pid, "target")
-        print(f"[info] launched pid={popen.pid} (attempt {attempt}/{attempts}),"
-              f" pumping + racing (timeout {args.timeout}s)", file=sys.stderr)
+        stdout_fh = open(args.stdout_markers, "w", encoding="utf-8") if args.stdout_markers else None
+        try:
+            popen = subprocess.Popen([args.java] + java_args, stdout=stdout_fh)
+            pids.add(popen.pid)
+            if args.attach_delay > 0:
+                print(f"[info] waiting {args.attach_delay}s before attach "
+                      f"(agent OnLoad window)", file=sys.stderr)
+                time.sleep(args.attach_delay)
+            instrument(popen.pid, "target")
+            print(f"[info] launched pid={popen.pid} (attempt {attempt}/{attempts}),"
+                  f" pumping + racing (timeout {args.timeout}s)", file=sys.stderr)
 
-        t0 = time.time()
-        last_java_seen = time.time()
-        last_enum = 0.0
-        settled = False
-        while time.time() - t0 < args.timeout and not settled:
-            # HOT: pump try_install on known pids only (~20ms cadence — the
-            # VM-ready window on short-lived targets can be ~1s)
-            for sc in list(scripts):
-                try:
-                    if sc.exports.tryinstall():
-                        break
-                except Exception:
-                    pass
-            # SETTLED: registrations captured (>=80 rows) and quiet for 3s.
-            # DETACH immediately — total frida attach window stays ~1min,
-            # dodging the JVM8 safepoint deadlock that builds up while both
-            # the cracked agent's attached thread and frida are resident.
-            # The game keeps running (agent-only, survives: probe3) while
-            # the user triggers feature code, decrypting function bodies.
-            if (reg_rows() - start_rows >= 80 and scripts
-                    and time.time() - last_enum > 3.0 and not any(
-                        r.get("type") == "regnatives" for r in rows[-3:])):
+            t0 = time.time()
+            last_java_seen = time.time()
+            last_enum = 0.0
+            settled = False
+            while time.time() - t0 < args.timeout and not settled:
+                # HOT: pump try_install on known pids only (~20ms cadence — the
+                # VM-ready window on short-lived targets can be ~1s)
                 for sc in list(scripts):
                     try:
-                        sc.session.detach()
+                        if sc.exports.tryinstall():
+                            break
                     except Exception:
                         pass
-                scripts.clear()
-                settled = True
-                print(f"[info] registrations settled ({reg_rows() - start_rows} "
-                      f"rows) — detached; game runs free for "
-                      f"{args.play_wait}s gameplay phase", file=sys.stderr)
-            # COLD: look for spawned helper processes occasionally
-            if time.time() - last_enum > 0.5:
-                last_enum = time.time()
-                try:
-                    for proc in device.enumerate_processes():
-                        if proc.name.lower().startswith(args.attach_name):
-                            last_java_seen = time.time()
-                            if proc.pid not in pids:
-                                instrument(proc.pid, "race")
-                except Exception as e:
-                    print(f"[warn] enumerate: {e}", file=sys.stderr)
-                if time.time() - last_java_seen > 3.0 and popen.poll() is not None:
-                    break  # target gone and no java left
-            time.sleep(0.02)
-
-        gained = reg_rows() - start_rows
-        if settled and popen.poll() is None:
-            # PHASE 2: gameplay window — user triggers feature code in the
-            # running game; frida is fully detached so no safepoint clash
-            print(f"[info] PHASE 2: play the game now "
-                  f"({args.play_wait}s, frida detached)", file=sys.stderr)
-            end = time.time() + args.play_wait
-            while time.time() < end and popen.poll() is None:
-                time.sleep(1.0)
-            # PHASE 3: short re-attach for the memory dump only
-            if popen.poll() is None:
-                print("[info] PHASE 3: re-attaching for module memory dump",
-                      file=sys.stderr)
-                try:
-                    session = device.attach(popen.pid)
-                    pids.add(popen.pid)
-                    sc = session.create_script(script_src)
-                    sc.on("message", on_message)
-                    sc.load()
-                    scripts.append(sc)
-                    for _ in range(40):
+                # SETTLED: registrations captured (>=80 rows) and quiet for 3s.
+                # DETACH immediately — total frida attach window stays ~1min,
+                # dodging the JVM8 safepoint deadlock that builds up while both
+                # the cracked agent's attached thread and frida are resident.
+                # The game keeps running (agent-only, survives: probe3) while
+                # the user triggers feature code, decrypting function bodies.
+                if (reg_rows() - start_rows >= 80 and scripts
+                        and time.time() - last_enum > 3.0 and not any(
+                            r.get("type") == "regnatives" for r in rows[-3:])):
+                    for sc in list(scripts):
                         try:
-                            if sc.exports.tryinstall():
-                                break
+                            sc.session.detach()
                         except Exception:
                             pass
-                        time.sleep(0.25)
-                    sc.exports.dumpmodule()
-                    # wait for the dump transfer to finish (46MB in 1MiB
-                    # chunks; on_message writes the file on memdump-done)
-                    for _ in range(75):
-                        if list(Path(".").glob("memdump_*.lib")):
-                            break
-                        time.sleep(1.0)
-                except Exception as e:
-                    print(f"[warn] phase 3 re-attach failed: {e}",
+                    scripts.clear()
+                    settled = True
+                    print(f"[info] registrations settled ({reg_rows() - start_rows} "
+                          f"rows) — detached; game runs free for "
+                          f"{args.play_wait}s gameplay phase", file=sys.stderr)
+                # COLD: look for spawned helper processes occasionally
+                if time.time() - last_enum > 0.5:
+                    last_enum = time.time()
+                    try:
+                        for proc in device.enumerate_processes():
+                            if proc.name.lower().startswith(args.attach_name):
+                                last_java_seen = time.time()
+                                if proc.pid not in pids:
+                                    instrument(proc.pid, "race")
+                    except Exception as e:
+                        print(f"[warn] enumerate: {e}", file=sys.stderr)
+                    if time.time() - last_java_seen > 3.0 and popen.poll() is not None:
+                        break  # target gone and no java left
+                time.sleep(0.02)
+
+            gained = reg_rows() - start_rows
+            if settled and popen.poll() is None:
+                # PHASE 2: gameplay window — user triggers feature code in the
+                # running game; frida is fully detached so no safepoint clash
+                print(f"[info] PHASE 2: play the game now "
+                      f"({args.play_wait}s, frida detached)", file=sys.stderr)
+                end = time.time() + args.play_wait
+                while time.time() < end and popen.poll() is None:
+                    time.sleep(1.0)
+                # PHASE 3: short re-attach for the memory dump only
+                if popen.poll() is None:
+                    print("[info] PHASE 3: re-attaching for module memory dump",
                           file=sys.stderr)
+                    try:
+                        session = device.attach(popen.pid)
+                        pids.add(popen.pid)
+                        sc = session.create_script(script_src)
+                        sc.on("message", on_message)
+                        sc.load()
+                        scripts.append(sc)
+                        for _ in range(40):
+                            try:
+                                if sc.exports.tryinstall():
+                                    break
+                            except Exception:
+                                pass
+                            time.sleep(0.25)
+                        sc.exports.dumpmodule()
+                        # wait for the dump transfer to finish (46MB in 1MiB
+                        # chunks; on_message writes the file on memdump-done)
+                        for _ in range(75):
+                            if list(dump_dir.glob("memdump_*.lib")):
+                                break
+                            time.sleep(1.0)
+                    except Exception as e:
+                        print(f"[warn] phase 3 re-attach failed: {e}",
+                              file=sys.stderr)
+                for p in list(pids):
+                    if alive(p):
+                        _terminate_pid(p)
+                break  # two-phase flow completes in one attempt
             for p in list(pids):
                 if alive(p):
-                    try:
-                        subprocess.run(["taskkill", "/F", "/PID", str(p)],
-                                       capture_output=True, timeout=10)
-                    except Exception:
-                        pass
-            break  # two-phase flow completes in one attempt
-        for p in list(pids):
-            if alive(p):
-                try:
-                    subprocess.run(["taskkill", "/F", "/PID", str(p)],
-                                   capture_output=True, timeout=10)
-                except Exception:
-                    pass
+                    _terminate_pid(p)
+        finally:
+            if stdout_fh is not None:
+                stdout_fh.close()
 
         # success = reached the detach/gameplay handoff; a crash that merely
         # banked rows must NOT count as success (rows without the memdump
@@ -275,7 +296,6 @@ def main() -> int:
         time.sleep(2.0)
 
     if args.payload_out:
-        import os
         import shutil
         os.makedirs(args.payload_out, exist_ok=True)
         for r in rows:

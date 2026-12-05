@@ -37,12 +37,20 @@ CFR / Vineflower / Procyon 各自跑，按“成员名命中率”（对照 clas
 所以“JDK 装在 D:\java21、只配 JAVA_HOME”也能直接用：
 
 ```bash
+python jdec.py doctor                   # 检查 JDK、引擎与可选工具就绪情况
 python jdec.py engines                  # 下载三个反编译引擎（带 sha1 校验）
 python jdec.py probe client.jar         # 先看对面是什么，不反编译
 python jdec.py decompile client.jar -o out
 python jdec.py auto client.jar -o out --web
+python jdec.py gui                      # 启动独立桌面工作台（支持拖拽 JAR/工作区、全局搜索与打包诊断）
 python jdec.py ircheck client.jar       # 改写底座门禁：解析→重汇编→逐字节比对
 python jdec.py verify client.jar        # JVM 门禁：每个类都要过 -Xverify:all
+```
+
+Windows 独立桌面端与安装程序构建：
+
+```bash
+python scripts/build_desktop.py --installer  # 生成 dist_desktop/Jdec/Jdec.exe 与 JdecSetup-*.exe
 ```
 
 退出码：0 成功 / 1 部分成功 / 2 失败。`decompile` 按**还原结果**判定（全失败或没有可用引擎 / java → 2）；
@@ -61,7 +69,7 @@ python jdec.py verify client.jar        # JVM 门禁：每个类都要过 -Xveri
 验收链产出的是检查结论，**不是阶段判定**：04 的状态由 `docs/ROADMAP.md` 记录，
 运行器不自称门槛达成。完整验收需自备外置授权语料；`--selfcheck` 是仓库内模式。
 
-当前状态：alpha，核心回归全绿。**断言数与用例数以
+当前状态：beta（`0.3.0b1`），核心回归全绿。**断言数与用例数以
 `python src/tests/run_tests.py` 的实际输出为准**——数字随用例增删变化，
 历次实测只记在 `docs/RESEARCH_LINE.md` 的带日期时点快照里，本页不维护。
 测试素材与回归套件仅存在于源码仓库。
