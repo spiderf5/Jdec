@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Prepare SHA-256 verified decompiler engines
+        run: |
+          python jdec.py engines
+          python scripts/verify_engine_bundle.py --verify engines
+
+      - name: Build Python wheel and Windows desktop installers
+        run: |
+          python -m pip install --upgrade pip wheel
+          python -m pip wheel . -w dist --no-deps
+          python scripts/build_desktop.py --installer
+
+      - name: Compute SHA256SUMS
+        shell: pwsh
+        run: |
+          $artifacts = @(
+            Get-ChildItem dist\jdec-*.whl
+            Get-Item dist_desktop\Jdec-*-win64.zip
+            Get-Item dist_desktop\JdecSetup-*-win64.exe
+          )
+          $lines = foreach ($f in $artifacts) {
+            $h = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          Set-Content -Path dist_desktop\SHA256SUMS.txt -Value $lines -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, 'b') || contains(github.ref_name, 'a') || contains(github.ref_name, 'rc') }}
+          files: |
+            dist/jdec-*.whl
+            dist_desktop/Jdec-*-win64.zip
+            dist_desktop/JdecSetup-*-win64.exe
+            dist_desktop/SHA256SUMS.txt

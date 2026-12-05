@@ -231,6 +231,13 @@ class Member:
         return bool(self.access_flags & ACC_SYNTHETIC)
 
 
+def is_safe_internal_name(name: str) -> bool:
+    """True when an archive entry or JVM internal class path cannot escape a root."""
+    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+        return False
+    return all(seg not in ("", ".", "..") and ":" not in seg for seg in name.split("/"))
+
+
 @dataclass
 class ClassFile:
     major: int

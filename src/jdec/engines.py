@@ -27,27 +27,27 @@ def maven_base() -> str:
     """Base URL for engine downloads; JDEC_MAVEN_MIRROR allows an internal mirror."""
     return (os.environ.get("JDEC_MAVEN_MIRROR") or MAVEN).rstrip("/")
 
-# Maven Central publishes an official .sha1 per artifact (verified against the
-# local copies 2026-10-07).  A download - and every cached copy, forever - is
-# held to these values, so a truncated or silently swapped jar can never be
+# Verified upstream release digests (pinned against verified Maven Central
+# engine artifacts). A download - and every cached copy, forever - is held to
+# these SHA-256 values, so a truncated or silently swapped jar can never be
 # adopted as an engine.
-_SHA1: dict[str, str] = {
-    "cfr-0.152.jar": "48ef4892cfe8feffddbbd0ff077735140557db74",
-    "vineflower-1.11.1.jar": "77767cdbc76d116c6d5e1565ec387e531085b9f4",
-    "procyon-compilertools-0.6.0.jar": "44c59529227960fec1be237ac97304303caf0ba3",
-    "procyon-core-0.6.0.jar": "8f5a33f81d7027d11f1eeb609d9f467f97454c1c",
+_SHA256: dict[str, str] = {
+    "cfr-0.152.jar": "f686e8f3ded377d7bc87d216a90e9e9512df4156e75b06c655a16648ae8765b2",
+    "vineflower-1.11.1.jar": "a615d07ddbbcd489369674f40e42df639c32be95410890b38f173d5c1e2ea39c",
+    "procyon-compilertools-0.6.0.jar": "5b5b40d4bae758a823210c5c1513f2027bd7fe2e9421cd2b004c5d91b0676956",
+    "procyon-core-0.6.0.jar": "e52096fde7ce4c84db7a943298ae6cad4ea9e33824fe6ccb99c308a7ad7e594c",
 }
 
 
-def _sha1(data: bytes) -> str:
+def _sha256(data: bytes) -> str:
     import hashlib
-    return hashlib.sha1(data).hexdigest()
+    return hashlib.sha256(data).hexdigest()
 
 
-def _sha1_file(path: Path) -> str:
+def _sha256_file(path: Path) -> str:
     """Digest a jar in 1 MiB chunks instead of materialising all 5.9 MB."""
     import hashlib
-    digest = hashlib.sha1()
+    digest = hashlib.sha256()
     with Path(path).open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
@@ -55,11 +55,11 @@ def _sha1_file(path: Path) -> str:
 
 
 def _intact(path: Path, want_hash: str | None) -> bool:
-    """A cached jar is usable only if its size and pinned sha1 still match."""
+    """A cached jar is usable only if its size and pinned sha256 still match."""
     try:
         if not path.is_file() or path.stat().st_size <= 10_000:
             return False
-        return not want_hash or _sha1_file(path) == want_hash
+        return not want_hash or _sha256_file(path) == want_hash
     except OSError:
         return False
 
@@ -69,16 +69,16 @@ def verify_bundle(engines_dir: Path) -> dict:
 
     Returns {"ok": bool, "files": {name: ok|missing|mismatch|corrupt}}.
     `available()` deliberately only checks size and the zip directory, so this
-    sha1 check is the thing that makes an offline bundle trustworthy.
+    sha256 check is the thing that makes an offline bundle trustworthy.
     """
     files: dict[str, str] = {}
-    for fname, want in _SHA1.items():
+    for fname, want in _SHA256.items():
         jar = Path(engines_dir) / fname
         if not jar.is_file():
             files[fname] = "missing"
             continue
         try:
-            if jar.stat().st_size <= 10_000 or _sha1_file(jar) != want:
+            if jar.stat().st_size <= 10_000 or _sha256_file(jar) != want:
                 files[fname] = "mismatch"
                 continue
             with zipfile.ZipFile(jar) as z:
@@ -308,8 +308,8 @@ def _obtain_online(fname: str, rel: str,
             data = r.read()
     except Exception as exc:  # noqa: BLE001 - network, TLS, HTTP status
         return None, str(exc)
-    if want_hash and _sha1(data) != want_hash:
-        return None, "sha1 mismatch - refusing to install"
+    if want_hash and _sha256(data) != want_hash:
+        return None, "sha256 mismatch - refusing to install"
     return data, ""
 
 
@@ -385,7 +385,7 @@ def ensure_engines(engines_dir: Path, want: list[str] | None = None,
     missing: list[str] = []
     for key in want or list(ENGINES):
         for fname, rel in _ARTIFACTS.get(key, []):
-            if not _ensure_one(engines_dir / fname, rel, _SHA1.get(fname),
+            if not _ensure_one(engines_dir / fname, rel, _SHA256.get(fname),
                                offline=offline, src=src, quiet=quiet):
                 missing.append(key)
                 break

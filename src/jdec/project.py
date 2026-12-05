@@ -29,6 +29,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import classfile as CF
 from . import mcmod as MM
 from . import probe as PB
 from . import toolchain as TC
@@ -1029,9 +1030,10 @@ def export_project(
         dir_stems_cache: dict[Path, list[tuple[Path, str]]] = {}
         claimed_stems: dict[Path, set[str]] = {}
 
+        target_src_root = target_src.resolve()
         # Pass 1: Plan destinations and collect class renames for reserved names and case twin collisions
         for j_file in actual_src.rglob("*.java"):
-            if "_work" in j_file.parts:
+            if "_work" in j_file.parts or "unsafe" in j_file.parts:
                 continue
             rel = j_file.relative_to(actual_src)
             parts = list(rel.parts)
@@ -1076,7 +1078,12 @@ def export_project(
                     if raw_stem != stem:
                         renamed_cls = raw_stem
 
-            dest_file = target_src.joinpath(*parts)
+            decoded_parts = [urllib.parse.unquote(p) for p in parts[:-1]] + [orig_cls]
+            if not all(CF.is_safe_internal_name(seg) for seg in decoded_parts if seg):
+                continue
+            dest_file = (target_src.joinpath(*parts)).resolve()
+            if not dest_file.is_relative_to(target_src_root):
+                continue
             dest_file.parent.mkdir(parents=True, exist_ok=True)
 
             if renamed_cls and renamed_cls != orig_cls:

@@ -335,15 +335,16 @@ def cmd_behave(args: argparse.Namespace) -> int:
             print(f"  - {ex}")
         cases = cases + der.cases
         if args.stable and cases:
+            repeat = max(2, int(getattr(args, "repeat", 2) or 2))
             try:
                 kept, why = CS.stabilise(cases, orig, classpath=args.cp or (),
-                                         sandbox=sandbox)
+                                         sandbox=sandbox, repeat=repeat)
             except Exception as exc:  # noqa: BLE001 - reported, not retried
                 print(str(exc))
                 return 2
             print(f"stable    : {why['kept']} kept "
                   f"({why['kept'] - why['throws']} returned a value, "
-                  f"{why['throws']} threw the same exception both runs), "
+                  f"{why['throws']} threw consistently across {repeat} runs), "
                   f"{why['unstable']} dropped (the original disagreed with "
                   f"itself)")
             cases = kept
@@ -775,7 +776,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             extra = " (ProcyonBridge.class missing)"
         print(f"    {str(info['label']):<22} {state}{extra}")
     if payload["bundle"] is not None:
-        print(f"  bundle sha1: {'OK' if payload['bundle'].get('ok') else 'INVALID'}")
+        print(f"  bundle sha256: {'OK' if payload['bundle'].get('ok') else 'INVALID'}")
     print(f"  ghidra     : {opt['ghidra'] or 'missing (optional)'}")
     print(f"  frida/node : frida={opt['frida'] or 'no'}, node={opt['node'] or 'no'}")
     for h in payload["hints"]:

@@ -934,3 +934,107 @@ def test_hardened_scan_and_pass2_recovery() -> None:
               oc_foo is not None and oc_foo.rel == "pkg/Foo.java"
               and (out_dir / "src" / "pkg" / "Foo.java").is_file(),
               str(oc_foo))
+
+
+def test_decompile_isolates_unsafe_traversal_names() -> None:
+    """Path-traversal internal names or zip entries are quarantined under unsafe/."""
+    print("security: malformed internal names and zip traversal paths are quarantined")
+    import io
+    import contextlib
+    from unittest.mock import patch
+    from jdec import analyze as AZ
+    from jdec import classfile as CF
+    from jdec import decompile as DC
+    from jdec import engines as EN
+    from jdec import probe as PB
+    from jdec import project as PJ
+
+    for bad in ("../../evil", "/abs/Evil", "C:Evil", "pkg\\..\\Evil", "."):
+        srel = DC._safe_rel(bad)
+        orel = DC._out_rel(bad, bad, set())
+        check(f"_safe_rel({bad!r}) contained in unsafe/",
+              srel.startswith("unsafe/") and ".." not in srel and "\\" not in srel, srel)
+        check(f"_out_rel({bad!r}) contained in unsafe/",
+              orel.startswith("unsafe/") and ".." not in orel and "\\" not in orel, orel)
+
+    with zipfile.ZipFile(SAMPLE) as zf:
+        sample_cls = next(
+            zf.read(n) for n in zf.namelist()
+            if n.endswith(".class") and "broken" not in n.lower()
+        )
+    cf_bad = CF.parse(sample_cls)
+    utf_idx = cf_bad.cp[cf_bad.this_class][1][0]
+    cf_bad.set_utf8(utf_idx, "../../EvilClass")
+    bad_cls_bytes = cf_bad.serialize()
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        evil_jar = root / "evil.jar"
+        clean_cf = CF.parse(sample_cls)
+        with zipfile.ZipFile(evil_jar, "w") as z:
+            z.writestr(clean_cf.name + ".class", sample_cls)
+            z.writestr("pkg/Holder.class", bad_cls_bytes)
+            z.writestr("../../BadZipEntry.class", sample_cls)
+
+        unsafe_list: list[str] = []
+        good, broken, entries = DC._jar_index(
+            evil_jar, validate=True, unsafe_names=unsafe_list,
+        )
+        check("_jar_index excludes unsafe names from good",
+              good == [clean_cf.name], str(good))
+        check("_jar_index captures both class and zip-entry traversals",
+              "../../EvilClass" in unsafe_list and "../../BadZipEntry" in unsafe_list,
+              str(unsafe_list))
+
+        packed = root / "packed.jar"
+        DC._pack_names(evil_jar, [clean_cf.name, "../../EvilClass"], packed,
+                       entries, extra_jar=evil_jar)
+        with zipfile.ZipFile(packed) as pz:
+            pnames = pz.namelist()
+        check("_pack_names excludes all .. entries from chunk jar",
+              all(CF.is_safe_internal_name(p[:-6]) for p in pnames if p.endswith(".class")),
+              str(pnames))
+
+        out_dir = root / "work" / "out"
+        stage_dir = root / "engines"
+        stage_dir.mkdir()
+
+        def fake_run(eng, edir, inp, odir, **kw):
+            odir_p = Path(odir)
+            odir_p.mkdir(parents=True, exist_ok=True)
+            dest = odir_p / (clean_cf.name + ".java")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("public class Clean {}\n", encoding="utf-8")
+            return EN.RunResult(eng.key, kw.get("variant", "default"), True,
+                                {clean_cf.name + ".java": dest})
+
+        with patch.object(EN.Engine, "available", return_value=True), \
+             patch.object(EN, "run_engine", side_effect=fake_run), \
+             patch.object(PB, "profile_jar", return_value=PB.JarProfile(path=evil_jar, classes=3)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rep = DC.decompile(evil_jar, out_dir, stage_dir,
+                               engine_order=["cfr"], verify_all=False)
+        DC.write_report(rep, out_dir)
+
+        check("no EvilClass/BadZipEntry escaped out_dir",
+              not list((root / "work").glob("*.java"))
+              and not list(root.glob("Evil*.java"))
+              and not list(root.glob("BadZip*.java")))
+        unsafe_files = list((out_dir / "src" / "unsafe").glob("*.java"))
+        check("quarantined placeholders written inside src/unsafe/",
+              len(unsafe_files) == 2, str(unsafe_files))
+        check("report notes document unsafe quarantine",
+              any("unsafe" in n for n in rep.notes), str(rep.notes))
+
+        scan = AZ.scan_jar(evil_jar)
+        sig_map = {s.name: s.signals for s in scan.signals}
+        check("analyze flags unsafe-name signal",
+              "unsafe-name" in sig_map.get("../../EvilClass", [])
+              and "unsafe-name" in sig_map.get(clean_cf.name, []),
+              str(sig_map))
+
+        proj_dir = root / "proj"
+        PJ.export_project(evil_jar, proj_dir, src_dir=out_dir, with_stubs=False)
+        check("export_project skips unsafe quarantine stubs",
+              not list((proj_dir / "src" / "main" / "java" / "unsafe").glob("*.java"))
+              if (proj_dir / "src" / "main" / "java" / "unsafe").exists() else True)

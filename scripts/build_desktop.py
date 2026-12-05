@@ -133,7 +133,7 @@ def _build_trimmed_jdk(jdk_out: Path) -> bool:
 
 
 def _copy_engines(src_engines: Path, dest_engines: Path) -> bool:
-    print(f"[4/5] Bundling SHA1-verified engines from {src_engines} ...")
+    print(f"[4/5] Bundling SHA256-verified engines from {src_engines} ...")
     dest_engines.mkdir(parents=True, exist_ok=True)
     bundle = EN.verify_bundle(src_engines)
     if not bundle["ok"]:
@@ -180,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
     build_venv = Path(args.build_venv).resolve()
     app_dir = out_dir / "Jdec"
     if app_dir.exists():
-        for locked_probe in (app_dir / "Jdec.exe", app_dir / "_internal" / "python313.dll"):
+        for locked_probe in (app_dir / "Jdec.exe", *app_dir.glob("_internal/python3*.dll")):
             if locked_probe.is_file():
                 try:
                     with locked_probe.open("r+b"):

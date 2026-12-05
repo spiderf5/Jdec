@@ -73,7 +73,8 @@ engines/frida/.mixin.out/
 study/
 # resident JDK for class v69 (installed via tsinghua adoptium mirror)
 jdk25/
-# stub-jar cache fingerprints (rebuilt from STUB_SOURCES)
+# compiled stub-jar SHA-256 source fingerprints (rebuilt from src/jdec/stubs.py;
+# decompiler engine jars in this directory use _SHA256 verification in engines.py)
 engines/*.sha256
 
 # desktop exe build outputs

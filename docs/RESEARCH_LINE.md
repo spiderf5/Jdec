@@ -358,3 +358,29 @@ Central 表述与本轮实测不符，仍待用户拍板。
   `jdec.stage04` / `jdec.support_matrix` 的 `--help` 正常。
 - Python 3.10 语法兼容 67 个文件；无 Ghidra 的 CI skip 路径 0 失败；
   ruff、wheel 解包自查、两个 selfcheck、`git diff --check` 全过。
+
+---
+
+## 13. 外部评审与 02 冲刺方法论复盘（2026-12-05）
+
+针对 2026-12-05 外部工程审阅意见，本节同步记录三项结论、永久化的方法论约束与对应代码整改。
+
+### 13.1 Stage 02（`83.2% → 90.8%`）基线纠偏与归因复盘
+
+- **时间线校正**：同口径（HMCL 411 + JavaFX 21-win `--cp`）下的实际演进是 `341/411 (83.0%, 10-31, 0 差异)` → `342/411 (83.2%, 11-04, 1 差异)` → `370/411 (90.0%, 12-05 初始过线, 0 差异)` → **`373/411 (90.8%, 12-05 深化优化, 0 差异)`**（其中纯返回值 `union_value` 由 `143/411 = 34.8%` 提升至 `166/411 = 40.4%`）。
+- **为何 10-31 的「10–20% 可达概率」估计偏保守**：当时误把「解释器未建模的标准库 API + 虚方法分派/Record BSM/沙盒初始化缺口」误判成「算法上无法触达的硬边界」。实证表明绝大多数增量来自：
+  1. 解释器标准库模型补全（`Runtime.version` / `ZoneId` / `Charset.defaultCharset` / 集合工厂 / `ReentrantLock` / `String` / `StringBuilder` / `Arrays`）；
+  2. 四个长杠杆缺陷修复（`invokevirtual` 按真实 `receiver.cls` 分派、`<init>` 类型守卫、`ObjectMethods.bootstrap` record 支持、对象图环检测 + `FileSystemProvider.installedProviders()` 预热消除 `DataPack.installPack` 唯一 JVM 差异）。
+- **永久固化「不可达判断前置 Checklist」**（后续任何阶段严禁未归因即判不可达）：
+  1. 缺口必须按 API / 字节码操作码级别逐条统计（沿用 `--focus` 与 `REACHABILITY_02.md` 手法），不得只按方法数拍脑袋；
+  2. 每个缺口明确划归三类之一：**① 未建模（可补模型） / ② 已知实现 bug（可修） / ③ 硬环境或研究级难题**；
+  3. **只有当第 ③ 类真实占比过半时，才允许书面给出「当前框架下不可达」的定论**。
+
+### 13.2 外部审阅缺口闭环（2026-12-05 落地）
+
+| 优先级 | 审阅指出问题 | 核查与实施结论 |
+| --- | --- | --- |
+| **P0** | `classfile.py::ClassFile.name` / `decompile.py::_safe_rel` / `_pack_names` 未过滤 `..` 路径穿越（与 `web.py` 不一致） | **已确认并修复**：`classfile.is_safe_internal_name()` 统一约束 `_jar_index`、`_pack_names`（含 `extra_jar`）、`_safe_rel`、`_out_rel`、`export_project` 与 `copy2` 落盘 containment；异常名称隔离至 `src/unsafe/` 记入 `report.json` 并标记 `analyze.py` `unsafe-name` 信号（附恶意 JAR 回归测试）。 |
+| **P0** | 引擎校验仍采用 `_SHA1`（`.gitignore` 的 `engines/*.sha256` 实为 `stubs.py` 源码缓存指纹，但安全审计场景引擎应统一 SHA-256） | **已统一升级**：`engines.py`、`verify_engine_bundle.py`、CLI/Web 文案与单测全部升级为硬编码 `_SHA256` 校验。 |
+| **P1** | `90.8%` 仅余 3 个方法且缺重复稳定性、判定率与等价率及各阶段口径混表 | **已补齐**：连续 5 次 HMCL `--engine both --union-gate 90` 复测 **5/5 均为 `373/411 = 90.8%`（`nodeny 372/411 = 90.5%`，`value 166/411 = 40.4%`，0 差异）**；为 `jdec behave` 新增 `--repeat N`；[ROADMAP.md](ROADMAP.md) 拆列判定率与等价率两条时间线、注明 `+3` 余量及阶段门槛定义差异。 |
+| **P2** | 缺乏第三方可一键重跑的真实混淆公开语料与 GitHub Release | **已补充**：新增 MIT 公开语料 + 固定 ProGuard 7.6.1 配置与自动化验收门禁 [PUBLIC_CORPUS.md](PUBLIC_CORPUS.md)（`scripts/public_corpus.py`），并将 GitHub Release 工作流与二进制安装包上线流程补齐；同时 [README.md](../README.md) 文档表全量改用 `HEAD` 绝对链接消除 PyPI 404。 |

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from harness import (  # noqa: F401
-    CL, EN, ENGINES_DIR, JAVAC, Path, SAMPLE, _compile_java, _jar_from,
-    check, json, os, shutil, subprocess, tempfile, zipfile,
+    CL, EN, ENGINES_DIR, JAVAC, Path, ROOT, SAMPLE, _compile_java, _jar_from,
+    check, json, os, shutil, subprocess, sys, tempfile, zipfile,
 )
 
 
@@ -189,17 +189,17 @@ def test_offline_engine_bundle() -> None:
         check("offline mode downloads nothing",
               not list(out.glob("*.jar")), str(list(out.iterdir())))
 
-        if all((ENGINES_DIR / n).is_file() for n in EN._SHA1):
+        if all((ENGINES_DIR / n).is_file() for n in EN._SHA256):
             good = root / "good"
             good.mkdir()
-            for name in EN._SHA1:
+            for name in EN._SHA256:
                 shutil.copy2(ENGINES_DIR / name, good / name)
             good_report = EN.verify_bundle(good)
             check("a real bundle verifies", good_report["ok"] is True,
                   str(good_report))
             bad = root / "bad"
             shutil.copytree(good, bad)
-            first = next(iter(EN._SHA1))
+            first = next(iter(EN._SHA256))
             with (bad / first).open("ab") as fh:
                 fh.write(b"x")
             bad_report = EN.verify_bundle(bad)
@@ -366,7 +366,7 @@ def test_engine_install_safety() -> None:
         # A verified offline source still installs, atomically.
         bundle = root / "bundle"
         bundle.mkdir()
-        for name in EN._SHA1:
+        for name in EN._SHA256:
             src = ENGINES_DIR / name
             if src.is_file():
                 shutil.copy2(src, bundle / name)
@@ -378,15 +378,15 @@ def test_engine_install_safety() -> None:
                     source_dir=bundle)
             check("a verified offline source installs cleanly",
                   missing == [], str(missing))
-            check("the installed jar matches the pinned sha1",
+            check("the installed jar matches the pinned sha256",
                   EN._intact(target / "cfr-0.152.jar",
-                             EN._SHA1["cfr-0.152.jar"]))
+                             EN._SHA256["cfr-0.152.jar"]))
 
         # Streamed digest must equal the whole-buffer digest.
         probe = root / "probe.bin"
         probe.write_bytes(b"jdec" * 4096)
-        check("streamed sha1 matches the whole-buffer sha1",
-              EN._sha1_file(probe) == EN._sha1(probe.read_bytes()))
+        check("streamed sha256 matches the whole-buffer sha256",
+              EN._sha256_file(probe) == EN._sha256(probe.read_bytes()))
 
         # The bridge short-circuit now points at the path javac writes to.
         bridge = root / "bridge"
@@ -496,4 +496,39 @@ def test_benchmark_find_javac_prefers_java_home() -> None:
             fallback = benchmark.find_javac()
         check("find_javac falls back to PATH without JAVA_HOME",
               fallback == str(path_javac), str(fallback))
+
+
+def test_public_corpus_lane_and_repeat_flag() -> None:
+    """Public ProGuard corpus passes all offline gates and --repeat stability works."""
+    print("corpus: public ProGuard lane and --repeat stability filter")
+    import io
+    import contextlib
+    from jdec import cli_args as CA
+
+    pub_script = ROOT.parent / "scripts" / "public_corpus.py"
+    if JAVAC is None or not pub_script.is_file():
+        print("  (skipped: requires JDK and repo scripts/public_corpus.py)")
+        return
+    ns = CA.build_parser().parse_args(
+        ["behave", "a.jar", "b.jar", "--derive", "--execute", "--repeat", "3"]
+    )
+    check("behave parses --repeat flag", ns.repeat == 3, str(ns))
+
+    sys.path.insert(0, str(ROOT.parent / "scripts"))
+    try:
+        import public_corpus as PC
+        with tempfile.TemporaryDirectory() as td:
+            rep_json = Path(td) / "pub.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = PC.main(["--json", str(rep_json)])
+            data = json.loads(rep_json.read_text(encoding="utf-8"))
+        check("public ProGuard corpus passes all gates", rc == 0, str(data))
+        check("public corpus has >=5 rewritten methods and 0 diffs",
+              data.get("rewritten_methods", 0) >= 5 and data.get("total_diffs") == 0,
+              str(data))
+        check("public corpus negative control catches tampered constant",
+              data.get("negative_control_diff_detected") is True, str(data))
+    finally:
+        if str(ROOT.parent / "scripts") in sys.path:
+            sys.path.remove(str(ROOT.parent / "scripts"))
 

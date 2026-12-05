@@ -215,6 +215,9 @@ def class_signals(cf, strings: list[str] | None = None) -> ClassSignals:
         if any((o, nm) in owners for o, nm in rules):
             sig.signals.append(label)
 
+    if not CF.is_safe_internal_name(cf.name):
+        sig.signals.append("unsafe-name")
+
     if strings is None:
         strings = AN.constant_strings(cf)
     blobs = sum(
@@ -292,6 +295,8 @@ def scan_jar(jar: Path, declared: list[str] | None = None,
 
             sig = class_signals(cf, strings)
             sig.entry = n
+            if not CF.is_safe_internal_name(n[:-6]) and "unsafe-name" not in sig.signals:
+                sig.signals.append("unsafe-name")
             if sig.signals:
                 res.signals.append(sig)
 
@@ -540,8 +545,8 @@ def render_markdown(a: Analysis) -> str:
             L.append(f"| {k} | {v} |")
         L.append("")
         interesting = [c for c in a.classes
-                       if set(c.signals) & {"process-exec", "native-library", "jni",
-                                            "anti-debug", "machine-fingerprint",
+                       if set(c.signals) & {"unsafe-name", "process-exec", "native-library",
+                                            "jni", "anti-debug", "machine-fingerprint",
                                             "self-integrity", "reflection"}]
         interesting.sort(key=lambda c: -len(c.signals))
         if interesting:

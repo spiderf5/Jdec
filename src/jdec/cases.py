@@ -405,39 +405,42 @@ def derive(jar: Path, rewritten=None, *, per_param: int = 4,
 
 def stabilise(cases: list[Case], jar: Path, *, java: str | None = None,
               timeout: int = 300, classpath=(),
-              sandbox: bool = False) -> tuple[list[Case], dict]:
+              sandbox: bool = False, repeat: int = 2) -> tuple[list[Case], dict]:
     """Keep the cases that are worth running against the rewrite.
 
-    Two filters, both measured on `original × original`:
+    Two filters, measured across ``repeat`` independent ``original × original``
+    comparisons (minimum 2):
 
-    **stable** — `compare` starts a fresh JVM per call, so two calls are two
-    processes: a method reading a clock, iterating a hash map or racing with
-    itself has a real chance to differ. Such a case can never be evidence.
+    **stable** — `compare` starts a fresh JVM per call, so multiple runs test
+    different processes: a method reading a clock, iterating a hash map or
+    racing with itself has a real chance to differ. Such a case is dropped.
 
     **judged** — a case that throws on one side and not the other, or that the
     driver could not invoke at all, is not evidence. A case that throws the
-    *same* exception twice is: the same input produced the same observable
-    outcome. It is weaker than a returned value (`pick(null)` NPE-ing at entry
-    says little), so it is kept and counted apart (`throws`) instead of being
-    thrown away.
+    *same* exception identically across all runs is weaker than a returned
+    value, so it is kept and counted apart (`throws`).
     """
-    counts = {"unstable": 0, "throws": 0, "kept": 0}
+    n_runs = max(2, int(repeat))
+    counts = {"unstable": 0, "throws": 0, "kept": 0, "repeat": n_runs}
     if not cases:
         return [], counts
-    first = compare(jar, jar, cases, java=java, timeout=timeout,
-                    classpath=classpath, sandbox=sandbox)
-    second = compare(jar, jar, cases, java=java, timeout=timeout,
-                     classpath=classpath, sandbox=sandbox)
+    runs = [
+        compare(jar, jar, cases, java=java, timeout=timeout,
+                classpath=classpath, sandbox=sandbox)
+        for _ in range(n_runs)
+    ]
     keep: list[Case] = []
     for i, case in enumerate(cases):
-        a = first.outcomes[i] if i < len(first.outcomes) else None
-        b = second.outcomes[i] if i < len(second.outcomes) else None
-        if not (a is not None and b is not None and a.judged and b.judged
-                and a.status == "same" and b.status == "same"
-                and a.left == b.left):
+        samples = [r.outcomes[i] if i < len(r.outcomes) else None for r in runs]
+        ref = samples[0]
+        if not (
+            ref is not None and ref.judged and ref.status == "same"
+            and all(s is not None and s.judged and s.status == "same" and s.left == ref.left
+                    for s in samples[1:])
+        ):
             counts["unstable"] += 1
             continue
-        if not a.left.startswith("OK:"):
+        if not ref.left.startswith("OK:"):
             counts["throws"] += 1
         keep.append(case)
     counts["kept"] = len(keep)

@@ -10,8 +10,8 @@ Flux）来自**外置且需授权**的语料，仓库里不放样本。第三方
 口径。为此提供两层：
 
 1. **内置生成式基准**：一键、无外置样本、带负控，任何人都能验证门禁本身工作。
-2. **外部语料模式**：把 83.0% 那条测量所需的输入与 classpath 逐项列清楚，
-   有授权样本的人可以照着复现，报告里会记录完整命令与环境。
+2. **公开可复现 ProGuard 语料**：`corpora/public/` + `scripts/public_corpus.py`（见 `docs/PUBLIC_CORPUS.md`），以 MIT 自研 Java 库经固定 ProGuard 7.6.1 混淆，第三方无需授权样本即可全量重跑 `probe / deflat / reasons / ircheck / verify / behave --engine both` 与负控。
+3. **外部语料模式**：把 HMCL（83.0% / 83.2% → 90.8%）测量所需的输入、classpath 与 5 次连续重测稳定性数据逐项列清楚，有授权样本的人可以照着复现。
 
 内置基准**不是** 411 全集的替代品：它是门禁的确定性冒烟回归，不能用来声明
 能力上限，更不能用来主张 02 门槛达标。
@@ -140,7 +140,11 @@ ROADMAP 新增节，**状态列是否推进仍需另行拍板**；未达标则�
 百分比与更新后的剩余归因，`docs/REACHABILITY_02.md` 给出条件式结论，02 仍
 「进行中」；04 已于 2026-11-06 达成，不改变 02 结论。
 
-**实测记录（2026-11-04，HotSpot 21 / manager 后端 / git `035ba13`）**：
+**实测记录（2026-12-05，HotSpot 21 / manager 后端 / 连续 5 次重复验证）**：
+在同口径 HMCL-3.15.2 + JavaFX 21-`win` 三个 jar 基础上，补强多态分派 / record / 标准库模型后连续执行 5 次 `--engine both --union-gate 90`（可通过 `--repeat N` 控制原始样本稳态复跑次数）：
+5 次实测 **5/5 完全一致**：`behave` `302/411 (73.5%, 112 val / 190 throw)`、`interp` `269/411 (65.5%, 127 val / 142 throw)`、**`union` `373/411 = 90.8%`**（门槛 `370`，余量 `+3` 方法 / `+0.73pp`）、`union nodeny` `372/411 = 90.5%`、**`union value` `166/411 = 40.4%`**、**`diff = 0`**、`exit code = 0`。
+
+**历史未达标实测记录保留（2026-11-04，HotSpot 21 / manager 后端 / git `035ba13`）**：
 JavaFX 21-`win` 三个 jar（sha1 见仓库外 `jdec_javafx/javafx_manifest.json`）；
 `deflat` 产出 411 个改写方法、3693 类 verify 全过；
 `union 342/411 = 83.2%`、`union nodeny 341/411 = 83.0%`（与历史基线一致）、

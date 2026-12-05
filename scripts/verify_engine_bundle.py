@@ -2,7 +2,7 @@
 """Build or verify an offline bundle of the four decompiler engine jars.
 
 ``--build`` runs ONCE on a machine with network access (it calls the normal
-downloader, which pins each jar to a hard-coded sha1). Everything after that
+downloader, which pins each jar to a hard-coded sha256). Everything after that
 is local: ``--verify`` never opens a socket and can run inside an air-gapped
 CI job. The jars are never committed and never packaged into the wheel.
 
@@ -30,11 +30,11 @@ from jdec import engines as EN  # noqa: E402 - sys.path is set above on purpose
 def _manifest(dest: Path) -> dict:
     paths = {name: rel for rows in EN._ARTIFACTS.values() for name, rel in rows}
     artifacts = []
-    for name, sha1 in EN._SHA1.items():
+    for name, sha256 in EN._SHA256.items():
         jar = dest / name
         artifacts.append({
             "name": name,
-            "sha1": sha1,
+            "sha256": sha256,
             "size": jar.stat().st_size if jar.is_file() else None,
             "maven_path": paths.get(name),
         })

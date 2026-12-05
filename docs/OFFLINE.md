@@ -3,7 +3,7 @@
 04 的两项交付之一。按 2026-11-04 拍板，采用**离线引擎包 + 断网 CI 门禁**：
 第三方引擎 jar **不进 wheel**（再分发许可、体积，以及 wheel-smoke 里
 「引擎缓存不得落在 site-packages」的断言都不允许），也不入库
-（`.gitignore` 忽略 `engines/*.jar`，`git ls-files '*.jar'` 恒为空）。
+（`.gitignore` 忽略 `engines/*.jar`，`git ls-files 'engines/*.jar'` 恒为空）。
 
 ## 为什么需要一层
 
@@ -13,7 +13,7 @@
 CFR 0.152、Vineflower 1.11.1、Procyon compilertools/core 0.6.0。
 运行期 Python 依赖为 0，但引擎仍是一次独立的网络获取。
 
-代码里本来就有「已存在且 sha1 匹配即跳过下载」的缓存逻辑，本交付把它
+代码里本来就有「已存在且 sha256 匹配即跳过下载」的缓存逻辑，本交付把它
 包装成可生成、可校验、可断网验证的产品路径。
 
 ## 生成离线包（一次性，在有网机器上）
@@ -29,8 +29,8 @@ python scripts/verify_engine_bundle.py --build /path/to/jdec-engines \
 # 或设置 JDEC_MAVEN_MIRROR 环境变量
 ```
 
-`--build` 调用常规下载器，每个 jar 都按 `engines.py` 里硬编码的 sha1 校验，
-写入 `ENGINES.json`（文件名、sha1、size、Maven 坐标、再分发提示）。
+`--build` 调用常规下载器，每个 jar 都按 `engines.py` 里硬编码的 sha256 校验，
+写入 `ENGINES.json`（文件名、sha256、size、Maven 坐标、再分发提示）。
 `--zip` 额外打一个压缩包。产物放在**仓库外**，不 commit。
 
 ## 在离线机器上安装
@@ -72,12 +72,12 @@ jdec ircheck target.jar
 
 ## 完整性
 
-`engines.available()` 只查文件大小和 zip 中央目录，**不查 sha1**。
-`engines.verify_bundle()` 与 `--verify-only` 会逐个校验 sha1 + size + zip 目录，
+`engines.available()` 只查文件大小和 zip 中央目录，**不查 sha256**。
+`engines.verify_bundle()` 与 `--verify-only` 会逐个校验 sha256 + size + zip 目录，
 返回 `ok / missing / mismatch / corrupt`；任何一个不是 `ok` 就退出 1。
 替换采用「先取得并校验合格替代品，再写临时文件 + `os.replace` 原子替换」：
 下载或离线源失败时**保留原 jar 并记入 missing**，不再静默删除一个本来能用的
-引擎。sha1 改用 1 MiB 分块计算，峰值内存从约 5.9 MB 降到 1 MB。
+引擎。sha256 改用 1 MiB 分块计算，峰值内存从约 5.9 MB 降到 1 MB。
 
 改一个字节的负控：
 

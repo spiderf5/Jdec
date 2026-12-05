@@ -283,7 +283,7 @@
         });
       }
       if (doc.bundle) {
-        rows.push(["Bundle SHA1", doc.bundle.ok ? "OK" : "INVALID"]);
+        rows.push(["Bundle SHA256", doc.bundle.ok ? "OK" : "INVALID"]);
       }
       $("doctor-kv").innerHTML = rows.map((r) => "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>").join("");
     } catch (err) {

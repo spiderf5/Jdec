@@ -18,8 +18,10 @@ Correctness details that matter here:
 from __future__ import annotations
 
 import concurrent.futures as cf
+import hashlib
 import json
 import os
+import re
 import shutil
 import time
 import zipfile
@@ -80,6 +82,7 @@ def _jar_index(
     limit: int = 0,
     validate: bool = True,
     native_counts: dict[str, int] | None = None,
+    unsafe_names: list[str] | None = None,
 ) -> tuple[list[str], list[str], dict[str, str]]:
     """Index a jar by class *internal* name.
 
@@ -87,6 +90,11 @@ def _jar_index(
     jar-in-jar layouts), and everything downstream - output paths, produced-set
     checks - is keyed on the internal name. Returns (good, broken, entry_map),
     where entry_map is internal name -> zip entry path.
+
+    Entries whose zip path or bytecode ``this_class`` name contains unsafe
+    traversal segments (``..``, leading ``/``, backslashes, ``:``) are
+    quarantined rather than passed to external decompilers or file sinks; when
+    *unsafe_names* is given, those quarantined names are appended to it.
 
     When *native_counts* is supplied alongside *validate=True*, populates
     ``native_counts[name]`` with the count of ``ACC_NATIVE`` methods so later
@@ -104,14 +112,28 @@ def _jar_index(
         if limit:
             cls = cls[:limit]
         for n in cls:
+            entry_stem = n[:-6]
             if not validate:
-                good.append(n[:-6])
-                entries[n[:-6]] = n
+                if not CF.is_safe_internal_name(entry_stem):
+                    broken.append(entry_stem)
+                    entries[entry_stem] = n
+                    if unsafe_names is not None:
+                        unsafe_names.append(entry_stem)
+                    continue
+                good.append(entry_stem)
+                entries[entry_stem] = n
                 continue
             try:
                 cf = CF.parse(z.read(n))
             except Exception:
-                broken.append(n[:-6])
+                broken.append(entry_stem)
+                continue
+            if not CF.is_safe_internal_name(entry_stem) or not CF.is_safe_internal_name(cf.name):
+                uname = cf.name if not CF.is_safe_internal_name(cf.name) else entry_stem
+                broken.append(uname)
+                entries[uname] = n
+                if unsafe_names is not None:
+                    unsafe_names.append(uname)
                 continue
             good.append(cf.name)
             entries[cf.name] = n
@@ -127,12 +149,15 @@ def _pack_names(jar: Path, names: list[str], out: Path, entries: dict[str, str],
     """Build a jar containing `names`, optionally plus everything in extra_jar.
 
     Entries are stored under the internal name, so a remapped class lands on a
-    path that matches what its own bytecode claims.
+    path that matches what its own bytecode claims. Unsafe paths are excluded
+    so downstream engines never receive ZipSlip archive entries.
     """
     out.parent.mkdir(parents=True, exist_ok=True)
     written: set[str] = set()
     with zipfile.ZipFile(jar) as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
         for n in names:
+            if not CF.is_safe_internal_name(n):
+                continue
             try:
                 zout.writestr(n + ".class", zin.read(entries.get(n, n + ".class")))
                 written.add(n + ".class")
@@ -141,11 +166,14 @@ def _pack_names(jar: Path, names: list[str], out: Path, entries: dict[str, str],
         if extra_jar and extra_jar.exists() and extra_jar != jar:
             with zipfile.ZipFile(extra_jar) as src:
                 for m in src.namelist():
-                    if m.endswith(".class") and m not in written:
-                        try:
-                            zout.writestr(m, src.read(m))
-                        except Exception:
-                            pass
+                    if not m.endswith(".class") or m in written:
+                        continue
+                    if not CF.is_safe_internal_name(m[:-6]):
+                        continue
+                    try:
+                        zout.writestr(m, src.read(m))
+                    except Exception:
+                        pass
     return out
 
 
@@ -198,12 +226,25 @@ def _escape_segment(seg: str) -> str:
     return "".join(out)
 
 
-def _safe_rel(name: str) -> str:
-    """A relative .java path for `name` that no case-insensitive FS can merge.
+def _quarantined_rel(name: str) -> str:
+    """Quarantine an unsafe class path strictly inside ``unsafe/``."""
+    norm = name.replace("\\", "/").strip("/")
+    parts = [re.sub(r"[^A-Za-z0-9_$%-]+", "_", _escape_segment(s))
+             for s in norm.split("/") if s not in ("", ".", "..")]
+    stem = "_".join(p for p in parts if p) or "class"
+    stem = stem.replace("..", "_")
+    digest = hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:8]
+    return f"unsafe/{stem[:80]}_{digest}.java"
 
-    Only applied to classes that really do collide, so the common output tree
-    keeps its natural names.
+
+def _safe_rel(name: str) -> str:
+    """A relative .java path for `name` that cannot escape src/ and stays case-safe.
+
+    Only applied directly to colliding or unsafe classes, so the common output
+    tree keeps its natural names.
     """
+    if not CF.is_safe_internal_name(name):
+        return _quarantined_rel(name)
     return "/".join(_escape_segment(s) for s in name.split("/")) + ".java"
 
 
@@ -216,7 +257,28 @@ def _out_rel(name: str, produced_stem: str, collisions: set[str]) -> str:
     outer file's path.
     """
     owner = produced_stem
+    if not CF.is_safe_internal_name(owner):
+        return _quarantined_rel(owner)
     return _safe_rel(owner) if owner in collisions else owner + ".java"
+
+
+def _contained_dest(src_dir: Path, rel: str) -> Path | None:
+    """Resolve `src_dir / rel` only when it strictly stays under `src_dir`."""
+    root = src_dir.resolve()
+    dest = (src_dir / rel).resolve()
+    if not dest.is_relative_to(root) or dest == root:
+        return None
+    return dest
+
+
+def _copy_contained(src_file: Path, src_dir: Path, rel: str) -> Path | None:
+    """Copy a decompiled file only inside `src_dir`, never escaping via traversal."""
+    dest = _contained_dest(src_dir, rel)
+    if dest is None:
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_file, dest)
+    return dest
 
 
 def _owns_file(outcome: ClassOutcome | None, rel: str, dest: Path) -> bool:
@@ -341,25 +403,52 @@ def decompile(
     # A single unparsable class makes Vineflower abort the whole run, so
     # validate up front and quarantine anything we cannot read.
     native_counts: dict[str, int] | None = {} if not skip_precheck else None
+    unsafe_names: list[str] = []
     good, broken, entries = _jar_index(
         input_path, limit=limit, validate=not skip_precheck,
         native_counts=native_counts,
+        unsafe_names=unsafe_names,
     )
     if broken:
-        print(f"  quarantined {len(broken)} unreadable class(es): "
+        print(f"  quarantined {len(broken)} unreadable/unsafe class(es): "
               + ", ".join(broken[:4]) + ("..." if len(broken) > 4 else ""))
     print(f"  {len(good)} classes")
-    if not good:
-        print("  nothing readable to decompile")
-        return _empty_report(input_path, src_dir, prof, order, t0, good + broken, broken)
-
-    if jobs <= 0:
-        jobs = min(4, max(1, (os.cpu_count() or 2)))
-    jobs = min(jobs, max(1, len(good) // 200 or 1))
 
     outcomes: dict[str, ClassOutcome] = {n: ClassOutcome(name=n) for n in good + broken}
     for n in broken:
         outcomes[n].status = "broken"
+    notes: list[str] = []
+    if unsafe_names:
+        for uname in unsafe_names:
+            rel = _quarantined_rel(uname)
+            dest = _contained_dest(src_dir, rel)
+            if dest is not None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(
+                    f"// Quarantined by jdec: unsafe internal/archive path {uname!r}\n",
+                    encoding="utf-8",
+                )
+            uo = outcomes[uname]
+            uo.rel = rel
+            uo.quality = Quality(
+                score=0.0, coverage=0.0, matched=0, total=0,
+                hard_error=True, leftover=0, unbalanced=False,
+                issues=[f"unsafe-name quarantined under {rel}"],
+                class_level_failure=True,
+            )
+        notes.append(f"quarantined {len(unsafe_names)} class(es) with unsafe path names under unsafe/")
+
+    if not good:
+        print("  nothing readable to decompile")
+        rep_empty = _empty_report(input_path, src_dir, prof, order, t0, good + broken, broken)
+        rep_empty.outcomes = outcomes
+        if notes:
+            rep_empty.notes.extend(notes)
+        return rep_empty
+
+    if jobs <= 0:
+        jobs = min(4, max(1, (os.cpu_count() or 2)))
+    jobs = min(jobs, max(1, len(good) // 200 or 1))
 
     classpath = [str(input_path)]
 
@@ -396,11 +485,17 @@ def decompile(
     for r in results:
         for rel, path in r.files.items():
             stem = rel[:-5]
-            dest = src_dir / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            if not CF.is_safe_internal_name(stem):
+                safe_rel = _quarantined_rel(stem)
+                _copy_contained(path, src_dir, safe_rel)
+                continue
+            dest = _contained_dest(src_dir, rel)
+            if dest is None:
+                continue
             if resume and dest.exists():
                 produced.add(stem)
                 continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, dest)
             produced.add(stem)
 
@@ -448,9 +543,8 @@ def decompile(
                     o.attempts.append(f"{lead}:isolated")
                     continue
                 rel = _safe_rel(name)
-                dest = src_dir / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_file, dest)
+                if _copy_contained(src_file, src_dir, rel) is None:
+                    continue
                 o.rel = rel
                 o.status = "ok"
                 o.engine = lead
@@ -584,8 +678,8 @@ def decompile(
                     q.issues.append(f"not written: {rel} belongs to {owner} "
                                     f"and came from another candidate")
                 else:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(path, dest)
+                    if _copy_contained(path, src_dir, rel) is None:
+                        continue
                     o.rel = rel
                     o.engine = ekey
                     o.variant = variant
@@ -681,6 +775,7 @@ def decompile(
         missing=missing, failed=failed, retried=retried, improved=improved,
         coverage_avg=coverage, outcomes=outcomes,
         native_methods=native_total, native_classes=native_classes,
+        notes=notes,
     )
     if clean_work:
         # A real run leaves thousands of intermediate files. Some environments
@@ -764,8 +859,8 @@ def _scan_error_markers(src_dir: Path, all_names: list[str],
             continue
         has_note = notes_cache.get(o.rel)
         if has_note is None:
-            p = src_dir / o.rel
-            if not p.exists():
+            p = _contained_dest(src_dir, o.rel)
+            if p is None or not p.exists():
                 notes_cache[o.rel] = False
                 continue
             try:
@@ -809,6 +904,8 @@ def write_report(rep: Report, out_dir: Path) -> None:
         lines.append(f"- native methods: {rep.native_methods} in "
                      f"{rep.native_classes} classes (no bytecode exists for "
                      f"these; they are declarations only)")
+    if rep.notes:
+        lines.append("- notes: " + "; ".join(rep.notes))
     lines.append("")
     if rep.profile:
         lines += ["## input profile", "", "```", rep.profile.summary(), "```", ""]
@@ -837,6 +934,7 @@ def write_report(rep: Report, out_dir: Path) -> None:
         "failed": rep.failed + rep.missing, "retried": rep.retried,
         "improved": rep.improved, "coverage_avg": rep.coverage_avg,
         "native_methods": rep.native_methods, "native_classes": rep.native_classes,
+        "notes": rep.notes,
         "classes": {k: {"status": v.status, "engine": v.engine, "variant": v.variant,
                         "rel": v.rel,
                         "native_methods": v.native_methods,

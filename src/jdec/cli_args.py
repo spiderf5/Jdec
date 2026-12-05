@@ -107,8 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
     sb.add_argument("--per-param", type=int, default=4,
                     help="how many inputs per parameter (default 4)")
     sb.add_argument("--no-stable", dest="stable", action="store_false",
-                    help="skip the self-consistency baseline (two runs of the "
+                    help="skip the self-consistency baseline (repeated runs of the "
                          "original are compared to drop non-deterministic cases)")
+    sb.add_argument("--repeat", type=int, default=2, metavar="N",
+                    help="self-consistency stability passes on the original jar "
+                         "when --derive keeps the baseline on (default 2)")
     sb.add_argument("--execute", action="store_true",
                     help="required: this runs methods from the target jars")
     sb.add_argument("--no-sandbox", dest="no_sandbox",
@@ -156,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--mirror", default=None, metavar="URL",
                     help="Maven mirror base URL (also JDEC_MAVEN_MIRROR)")
     se.add_argument("--verify-only", action="store_true",
-                    help="only verify a bundle's sha1/size/zip integrity, no install")
+                    help="only verify a bundle's sha256/size/zip integrity, no install")
     se.add_argument("--json", default=None, metavar="PATH",
                     help="write a machine-readable bundle/engine report")
     se.set_defaults(handler="cmd_engines")
@@ -168,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="engines directory to inspect "
                            "(default: JDEC_ENGINES_DIR / cache / repo)")
     sdoc.add_argument("--verify-engines", action="store_true",
-                      help="verify bundled engine jar SHA1 hashes against lockfile")
+                      help="verify bundled engine jar SHA256 hashes against lockfile")
     sdoc.add_argument("--json", nargs="?", const="-", default=None, metavar="PATH",
                       help="write diagnostics as JSON (stdout if omitted or '-')")
     sdoc.set_defaults(handler="cmd_doctor")

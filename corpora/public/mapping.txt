@@ -1,0 +1,42 @@
+io.jdec.corpus.ExprEval -> o.a:
+    io.jdec.corpus.OpKind parseOp(java.lang.String) -> a
+    int evalRpn(java.lang.String) -> a
+    boolean isBinaryToken(java.lang.String) -> a
+    int checksumSteps(int,int) -> a
+io.jdec.corpus.LedgerMap -> o.b:
+    java.lang.String formatPairs(java.util.List,int) -> a
+    int weightedScore(java.lang.String,int[]) -> a
+    java.lang.String lambda$formatPairs$1(java.lang.String) -> a
+    boolean lambda$formatPairs$0(java.lang.String) -> a
+io.jdec.corpus.OpKind -> o.c:
+    io.jdec.corpus.OpKind ADD -> a
+    io.jdec.corpus.OpKind SUB -> b
+    io.jdec.corpus.OpKind MUL -> c
+    io.jdec.corpus.OpKind DIV -> d
+    io.jdec.corpus.OpKind MOD -> e
+    io.jdec.corpus.OpKind XOR -> f
+    java.lang.String symbol -> a
+    int precedence -> a
+    io.jdec.corpus.OpKind[] $VALUES -> a
+    void <init>(java.lang.String,int,java.lang.String,int) -> <init>
+    int precedence() -> a
+    int apply(int,int) -> a
+    io.jdec.corpus.OpKind[] $values() -> a
+    void <clinit>() -> <clinit>
+io.jdec.corpus.PublicApi -> io.jdec.corpus.PublicApi:
+    void <init>() -> <init>
+    int verbCalc(java.lang.String,int,int) -> verbCalc
+    int parseHex(java.lang.String) -> parseHex
+    java.lang.String toHex(byte[]) -> toHex
+    java.lang.String tagLabel(java.lang.String) -> tagLabel
+    int rpn(java.lang.String) -> rpn
+    int opPrecedence(java.lang.String) -> opPrecedence
+    int stepHash(int,int) -> stepHash
+    java.lang.String summarizeKeys(java.util.List,int) -> summarizeKeys
+    int scoreArray(java.lang.String,int[]) -> scoreArray
+    int pipelineSmoke(java.lang.String,int) -> pipelineSmoke
+io.jdec.corpus.TokenCodec -> o.d:
+    int dispatchVerb(java.lang.String,int,int) -> a
+    int decodeHexPair(java.lang.String) -> a
+    java.lang.String encodeBytesHex(byte[]) -> a
+    java.lang.String normalizeTag(java.lang.String) -> a
