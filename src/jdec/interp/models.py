@@ -183,7 +183,10 @@ class Models:
         if cls == "java/lang/System":
             return True, self._system(engine, name, args)
         if cls == "java/util/Objects" and name in ("equals", "hashCode",
-                                                   "requireNonNull"):
+                                                   "requireNonNull",
+                                                   "requireNonNullElse",
+                                                   "isNull", "nonNull",
+                                                   "toString"):
             return True, self._objects(engine, name, args)
         if cls.startswith("java/nio/file/") or cls == "java/io/File":
             return True, self._files(engine, cls, name, args, receiver)
@@ -218,6 +221,10 @@ class Models:
                 lo, hi = as_int(args[0]), as_int(args[1])
                 return True, Obj("java/util/stream/Stream",
                                  {"items": list(range(lo, hi))})
+            if name == "rangeClosed":
+                lo, hi = as_int(args[0]), as_int(args[1])
+                return True, Obj("java/util/stream/Stream",
+                                 {"items": list(range(lo, hi + 1))})
         if cls.startswith("java/util/stream/Stream") \
                 or cls.startswith("java/util/stream/IntStream") \
                 or cls.startswith("java/util/stream/LongStream") \
@@ -729,6 +736,20 @@ class Models:
                 raise JavaThrow("java/lang/NullPointerException",
                                 "requireNonNull")
             return args[0]
+        if name == "requireNonNullElse":
+            if args[0] is not None:
+                return args[0]
+            if len(args) > 1 and args[1] is not None:
+                return args[1]
+            raise JavaThrow("java/lang/NullPointerException", "defaultObj")
+        if name == "isNull":
+            return 1 if args[0] is None else 0
+        if name == "nonNull":
+            return 0 if args[0] is None else 1
+        if name == "toString":
+            if args[0] is None:
+                return jstr(args[1]) if len(args) > 1 and args[1] is not None else "null"
+            return _to_text(args[0])
         raise Unsupported(f"Objects.{name} is not modelled")
 
     # -- files -----------------------------------------------------------
@@ -1153,8 +1174,23 @@ class Models:
                 raise JavaThrow("java/util/NoSuchElementException",
                                 "No value present")
             return value
-        if name == "orElse" or name == "orElseGet":
+        if name == "orElse":
             return value if value is not None else args[0]
+        if name == "orElseGet":
+            if value is not None:
+                return value
+            fn = args[0]
+            if isinstance(fn, Obj) and "_jdec_method" in fn.fields:
+                return self._sam(engine, fn, [])
+            raise Unsupported("Optional.orElseGet supplier is not modelled")
+        if name == "orElseThrow":
+            if value is not None:
+                return value
+            if args and isinstance(args[0], Obj) and "_jdec_method" in args[0].fields:
+                exc_obj = self._sam(engine, args[0], [])
+                exc_cls = exc_obj.cls if isinstance(exc_obj, Obj) else "java/lang/RuntimeException"
+                raise JavaThrow(exc_cls, "orElseThrow")
+            raise JavaThrow("java/util/NoSuchElementException", "No value present")
         if name == "ifPresent":
             if value is None:
                 return None
@@ -1162,12 +1198,42 @@ class Models:
             if isinstance(fn, Obj) and "_jdec_method" in fn.fields:
                 self._sam(engine, fn, [value])
             return None
+        if name == "ifPresentOrElse":
+            if value is not None:
+                fn = args[0]
+                if isinstance(fn, Obj) and "_jdec_method" in fn.fields:
+                    self._sam(engine, fn, [value])
+            elif len(args) > 1:
+                empty_fn = args[1]
+                if isinstance(empty_fn, Obj) and "_jdec_method" in empty_fn.fields:
+                    self._sam(engine, empty_fn, [])
+            return None
+        if name == "filter":
+            if value is None:
+                return Obj("java/util/Optional", {"value": None})
+            fn = args[0]
+            if isinstance(fn, Obj) and "_jdec_method" in fn.fields:
+                return receiver if as_int(self._sam(engine, fn, [value])) else Obj("java/util/Optional", {"value": None})
+            raise Unsupported("Optional.filter predicate is not modelled")
         if name == "map":
             if value is None:
                 return Obj("java/util/Optional", {"value": None})
             fn = args[0]
             return Obj("java/util/Optional",
                        {"value": self._sam(engine, fn, [value])})
+        if name == "flatMap":
+            if value is None:
+                return Obj("java/util/Optional", {"value": None})
+            fn = args[0]
+            res = self._sam(engine, fn, [value])
+            if res is None:
+                raise JavaThrow("java/lang/NullPointerException", "flatMap returned null")
+            return res
+        if name == "equals":
+            other = args[0] if args else None
+            if not isinstance(other, Obj) or other.cls != "java/util/Optional":
+                return 0
+            return 1 if value == other.fields.get("value") else 0
         raise Unsupported(f"Optional.{name} is not modelled")
 
     # -- regex -----------------------------------------------------------
@@ -1555,15 +1621,35 @@ class Models:
                 del items[:limit]
                 dst.extend(taken)
                 return len(taken)
-            if name == "pop" or name == "poll" or name == "removeFirst":
+            if name in ("pop", "poll", "pollFirst", "removeFirst"):
                 if not items:
-                    return None if name in ("pop", "poll") else \
-                        (_ for _ in ()).throw(
-                            JavaThrow("java/util/NoSuchElementException",
-                                      "deque empty"))
+                    if name in ("poll", "pollFirst"):
+                        return None
+                    raise JavaThrow("java/util/NoSuchElementException", "deque empty")
                 return items.pop(0)
+            if name in ("pollLast", "removeLast"):
+                if not items:
+                    if name == "pollLast":
+                        return None
+                    raise JavaThrow("java/util/NoSuchElementException", "deque empty")
+                return items.pop()
             if name == "peek" or name == "peekFirst":
                 return items[0] if items else None
+            if name == "peekLast":
+                return items[-1] if items else None
+            if name == "clear":
+                items.clear()
+                return None
+            if name == "contains" and args:
+                return 1 if args[0] in items else 0
+            if name == "remove" and args:
+                target_item = args[0]
+                if target_item in items:
+                    items.remove(target_item)
+                    return 1
+                return 0
+            if name == "toArray":
+                return Arr("java/lang/Object", list(items))
             if name == "isEmpty":
                 return 1 if not items else 0
             if name == "size":

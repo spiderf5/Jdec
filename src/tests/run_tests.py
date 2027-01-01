@@ -23,6 +23,7 @@ import harness as H  # noqa: E402
 from suites import (  # noqa: E402
     acceptance,
     core,
+    desktop_and_engines,
     integration,
     recovery,
     rewrite,
@@ -185,6 +186,11 @@ def main() -> int:
     H._run(web.test_web_package_dot_java_and_on_demand_match)
     H._run(web.test_web_jar_mode_and_ui_fixes)
     H._run(web.test_desktop_session_settings_tasks_and_diagnostics)
+    H._run(desktop_and_engines.test_task_manager_queue_and_cancel)
+    H._run(desktop_and_engines.test_desktop_single_instance_forwarding)
+    H._run(desktop_and_engines.test_bsm_switch_custom_and_condy)
+    H._run(desktop_and_engines.test_interp_optional_objects_deque_and_range_closed)
+    H._run(desktop_and_engines.test_offline_frida_to_ghidra_and_recover_chain)
     H._run(integration.test_export_rejects_escaping_resources)
     H._run(integration.test_native_extract_keeps_same_basename)
     H._run(integration.test_stub_bundle_failure_is_visible)

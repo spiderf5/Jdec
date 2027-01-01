@@ -396,6 +396,19 @@ body.window-drag::after {
   font: 600 15px var(--sans); pointer-events: none;
 }
 .check-grid label.dimmed { opacity: 0.42; }
+.task-queue-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-top: 6px; font: 11px var(--mono);
+}
+.queue-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 7px; border: 1px solid var(--border); border-radius: 3px;
+  background: var(--bg); color: var(--text);
+}
+.queue-drop {
+  border: 0; background: transparent; color: var(--danger);
+  cursor: pointer; font: 700 11px var(--mono); padding: 0 2px;
+}
 
 .toast {
   position: fixed; right: 16px; bottom: 40px; z-index: 80;

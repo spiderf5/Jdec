@@ -61,11 +61,14 @@ class _LineCapture(io.TextIOBase):
 
 
 class TaskManager:
-    """Thread-safe single-job runner powering UI deobf/decompile/engine actions."""
+    """Thread-safe queued task runner with cooperative cancellation."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counter = 0
+        self._active_cancel: threading.Event | None = None
+        self._queue: list[dict] = []
+        self._worker_running = False
         self._state: dict = {
             "id": 0,
             "kind": "",
@@ -76,45 +79,142 @@ class TaskManager:
             "error": None,
             "started_at": None,
             "finished_at": None,
+            "cancel_requested": False,
         }
         self._logs: list[str] = []
 
+    def _snapshot_locked(self, offset: int = 0) -> dict:
+        st = dict(self._state)
+        st["log_total"] = len(self._logs)
+        st["log_lines"] = self._logs[max(0, offset):]
+        st["queue"] = [
+            {"id": item["id"], "kind": item["kind"], "target": item["target"]}
+            for item in self._queue
+        ]
+        st["queue_len"] = len(self._queue)
+        return st
+
     def snapshot(self, offset: int = 0) -> dict:
         with self._lock:
-            st = dict(self._state)
-            lines = self._logs[max(0, offset):]
-            st["log_total"] = len(self._logs)
-            st["log_lines"] = lines
-            return st
+            return self._snapshot_locked(offset)
 
     def start(self, kind: str, params: dict, on_complete=None) -> dict:
+        spawn = False
         with self._lock:
-            if self._state["status"] == "running":
-                raise RuntimeError("Another task is currently running")
             self._counter += 1
             tid = self._counter
+            target_s = str(params.get("target") or "")
+            if self._worker_running or self._state["status"] == "running":
+                self._queue.append({
+                    "id": tid,
+                    "kind": kind,
+                    "target": target_s,
+                    "params": dict(params),
+                    "on_complete": on_complete,
+                })
+                snap = self._snapshot_locked(0)
+                snap["enqueued_id"] = tid
+                snap["enqueued_position"] = len(self._queue)
+                snap["queued"] = True
+                return snap
+
             self._logs.clear()
+            self._active_cancel = threading.Event()
+            self._worker_running = True
             self._state = {
                 "id": tid,
                 "kind": kind,
-                "target": str(params.get("target") or ""),
+                "target": target_s,
                 "status": "running",
                 "exit_code": None,
                 "result_path": None,
                 "error": None,
                 "started_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "finished_at": None,
+                "cancel_requested": False,
             }
+            initial_job = {
+                "id": tid,
+                "kind": kind,
+                "target": target_s,
+                "params": dict(params),
+                "on_complete": on_complete,
+                "cancel_event": self._active_cancel,
+            }
+            spawn = True
 
-        t = threading.Thread(
-            target=self._run_worker,
-            args=(tid, kind, params, on_complete),
-            daemon=True,
-        )
-        t.start()
+        if spawn:
+            t = threading.Thread(target=self._run_loop, args=(initial_job,), daemon=True)
+            t.start()
         return self.snapshot()
 
-    def _run_worker(self, tid: int, kind: str, params: dict, on_complete) -> None:
+    def cancel(self, task_id: int | None = None) -> dict:
+        """Cancel a queued task by ID, or request cancellation of the active job."""
+        with self._lock:
+            if task_id is not None:
+                for idx, item in enumerate(self._queue):
+                    if item["id"] == task_id:
+                        self._queue.pop(idx)
+                        snap = self._snapshot_locked(0)
+                        snap["cancelled"] = True
+                        snap["cancelled_id"] = task_id
+                        snap["cancelled_scope"] = "queued"
+                        return snap
+
+            active_id = self._state.get("id")
+            if (
+                self._state.get("status") == "running"
+                and (task_id is None or task_id == active_id)
+                and self._active_cancel is not None
+            ):
+                if not self._active_cancel.is_set():
+                    self._active_cancel.set()
+                    self._state["cancel_requested"] = True
+                    self._logs.append("Cancellation requested by user (stopping at next safe boundary)...")
+                snap = self._snapshot_locked(0)
+                snap["cancelled"] = True
+                snap["cancelled_id"] = active_id
+                snap["cancelled_scope"] = "running"
+                return snap
+
+            snap = self._snapshot_locked(0)
+            snap["cancelled"] = False
+            return snap
+
+    def _run_loop(self, job: dict) -> None:
+        current: dict | None = job
+        while current is not None:
+            self._run_single(current)
+            with self._lock:
+                if self._queue:
+                    nxt = self._queue.pop(0)
+                    cancel_ev = threading.Event()
+                    self._active_cancel = cancel_ev
+                    self._logs.clear()
+                    self._state = {
+                        "id": nxt["id"],
+                        "kind": nxt["kind"],
+                        "target": nxt["target"],
+                        "status": "running",
+                        "exit_code": None,
+                        "result_path": None,
+                        "error": None,
+                        "started_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "finished_at": None,
+                        "cancel_requested": False,
+                    }
+                    current = {**nxt, "cancel_event": cancel_ev}
+                else:
+                    self._active_cancel = None
+                    self._worker_running = False
+                    current = None
+
+    def _run_single(self, job: dict) -> None:
+        tid = job["id"]
+        kind = job["kind"]
+        params = job["params"]
+        on_complete = job["on_complete"]
+        cancel_ev: threading.Event = job["cancel_event"]
         logger = CFG.get_logger()
         cap = _LineCapture(self._logs, self._lock)
         result_path: str | None = None
@@ -122,9 +222,14 @@ class TaskManager:
         err_msg: str | None = None
 
         try:
-            with contextlib.redirect_stdout(cap), contextlib.redirect_stderr(cap):
-                exit_code, result_path = self._dispatch(kind, params)
-                cap.flush()
+            if cancel_ev.is_set():
+                exit_code = 130
+                with self._lock:
+                    self._logs.append("Task cancelled before dispatch.")
+            else:
+                with contextlib.redirect_stdout(cap), contextlib.redirect_stderr(cap):
+                    exit_code, result_path = self._dispatch(kind, params)
+                    cap.flush()
         except Exception as exc:
             cap.flush()
             logger.exception("Task %s (%s) failed", tid, kind)
@@ -134,7 +239,11 @@ class TaskManager:
                 self._logs.append(f"ERROR: {err_msg}")
 
         finished = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if err_msg or exit_code >= 2:
+        if cancel_ev.is_set() and not err_msg:
+            final_status = "cancelled"
+            if exit_code == 0:
+                exit_code = 130
+        elif err_msg or exit_code >= 2:
             final_status = "error"
         elif exit_code == 1:
             final_status = "partial"

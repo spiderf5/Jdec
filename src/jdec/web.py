@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import difflib
+import hmac
 import json
 import re
 import shutil
@@ -77,6 +78,8 @@ class WorkbenchSession:
         self.work_dir: Path | None = Path(work_dir) if work_dir else None
         self.tasks = WT.TaskManager()
         self.shutdown_event = threading.Event()
+        self.instance_token: str | None = None
+        self.workspace_seq: int = 0
         self._lock = threading.Lock()
 
     def clear_caches(self) -> None:
@@ -89,6 +92,7 @@ class WorkbenchSession:
             resolved = Path(path).resolve() if path else None
             self.clear_caches()
             self.work_dir = resolved
+            self.workspace_seq += 1
             return self.work_dir
 
 
@@ -383,6 +387,49 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": False, "error": str(exc)}, status=409)
             return
 
+        if path == "/api/task/cancel":
+            data = self._read_json_body(allow_empty=True)
+            if data is None:
+                return
+            raw_tid = data.get("id")
+            tid: int | None = None
+            if raw_tid is not None:
+                try:
+                    tid = int(raw_tid)
+                except (TypeError, ValueError):
+                    self.send_json({"ok": False, "error": "Invalid task id"}, status=400)
+                    return
+            snap = self._tasks().cancel(tid)
+            self.send_json({"ok": True, "task": snap})
+            return
+
+        if path == "/api/instance/open":
+            if self.session is None or not self.session.instance_token:
+                self.send_error(403, "instance forwarding disabled")
+                return
+            provided = (self.headers.get("X-Jdec-Instance-Token") or "").strip()
+            if not provided or not hmac.compare_digest(provided, self.session.instance_token):
+                self.send_error(403, "invalid instance token")
+                return
+            data = self._read_json_body(allow_empty=True)
+            if data is None:
+                return
+            raw_p = (data.get("path") or "").strip()
+            if raw_p:
+                p = Path(raw_p)
+                if not p.exists():
+                    self.send_json({"ok": False, "error": f"Path not found: {raw_p}"}, status=404)
+                    return
+                resolved = self.session.set_work_dir(p)
+                CFG.add_recent(resolved)
+            server_port = getattr(self.server, "server_port", 0)
+            self.send_json({
+                "ok": True,
+                "url": f"http://127.0.0.1:{server_port}",
+                "work_dir": str(self.session.work_dir or ""),
+            })
+            return
+
         if path == "/api/shutdown":
             if self.session is not None:
                 self.session.shutdown_event.set()
@@ -457,6 +504,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 "mode": "empty" if wd is None else ("jar" if wd.is_file() else "dir"),
                 "recent": CFG.load_recent(),
                 "task": self._tasks().snapshot(0),
+                "workspace_seq": self.session.workspace_seq if self.session is not None else 0,
             })
             return
 

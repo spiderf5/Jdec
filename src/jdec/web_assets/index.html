@@ -305,9 +305,11 @@
         </div>
         <div class="row" style="margin-top:10px;">
           <button class="btn" id="btn-run-task">Run Task</button>
+          <button class="btn-ghost" id="btn-cancel-task" type="button" hidden>Cancel</button>
           <button class="btn-ghost" id="btn-hub-open-folder" type="button" hidden>Open Output</button>
           <span class="muted" id="task-status">idle</span>
         </div>
+        <div class="task-queue-bar muted" id="task-queue-info" hidden></div>
         <pre class="task-log" id="task-log">Ready. Select a target JAR or directory, then click Open Only or Run Task.</pre>
       </section>
     </div>

@@ -96,10 +96,21 @@
     }
   }
 
+  let _workspaceSeq = null;
   async function initDesktopSession() {
     try {
       const res = await fetch("/api/session");
       const sess = await res.json();
+      if (_workspaceSeq !== null && sess.workspace_seq != null && sess.workspace_seq !== _workspaceSeq) {
+        currentData.selected = null;
+        state.bytecodeCache = {};
+        state.diffCache = {};
+        state.auditLoaded = false;
+        $("hub-modal").hidden = true;
+        await loadTree();
+        if (state.view === "audit") loadAudit();
+      }
+      if (sess.workspace_seq != null) _workspaceSeq = sess.workspace_seq;
       renderRecentList(sess.recent || []);
       if (sess.work_dir) $("hub-path").value = sess.work_dir;
       refreshDoctorBadge();
@@ -113,6 +124,7 @@
       }
     } catch (err) { /* direct static mock servers omit /api/session gracefully */ }
   }
+  window.addEventListener("focus", () => { initDesktopSession(); });
 
   function renderRecentList(items) {
     const box = $("recent-list");
@@ -180,17 +192,71 @@
     });
   }
 
-  function updateTaskStatusBar(status, kind, exitCode) {
+  function updateTaskStatusBar(status, kind, exitCode, queueLen) {
     const pill = $("status-task");
-    if (!status || status === "idle") {
+    const qSuffix = queueLen > 0 ? (" +" + queueLen + " queued") : "";
+    if ((!status || status === "idle") && !queueLen) {
       pill.hidden = true;
       return;
     }
     pill.hidden = false;
-    pill.className = "status-task-pill " + (status === "running" ? "running" : (status === "error" ? "error" : ""));
-    pill.textContent = status === "running"
+    pill.className = "status-task-pill " + (status === "running" ? "running" : ((status === "error" || status === "cancelled") ? "error" : ""));
+    pill.textContent = (status === "running"
       ? ("running: " + kind)
-      : (kind + ": " + status + (exitCode != null ? " (exit " + exitCode + ")" : ""));
+      : (kind + ": " + status + (exitCode != null ? " (exit " + exitCode + ")" : ""))) + qSuffix;
+  }
+
+  function renderTaskQueue(queue) {
+    const box = $("task-queue-info");
+    if (!box) return;
+    if (!queue || !queue.length) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = "";
+    const lbl = document.createElement("span");
+    lbl.textContent = "Queued (" + queue.length + "): ";
+    box.appendChild(lbl);
+    queue.forEach((item) => {
+      const chip = document.createElement("span");
+      chip.className = "queue-chip";
+      const txt = document.createElement("span");
+      txt.textContent = "#" + item.id + " " + item.kind;
+      const x = document.createElement("button");
+      x.type = "button";
+      x.className = "queue-drop";
+      x.textContent = "x";
+      x.title = "Remove queued task";
+      x.addEventListener("click", () => cancelUiTask(item.id));
+      chip.appendChild(txt);
+      chip.appendChild(x);
+      box.appendChild(chip);
+    });
+  }
+
+  async function cancelUiTask(taskId) {
+    try {
+      const res = await fetch("/api/task/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(taskId != null ? { id: taskId } : {}),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "Cancel failed");
+      if (data.task && data.task.cancelled_scope === "queued") {
+        toast("Removed queued task #" + taskId, 2000);
+      } else if (data.task && data.task.cancelled_scope === "running") {
+        toast("Cancellation requested...", 2500);
+      }
+      if (data.task) {
+        renderTaskQueue(data.task.queue || []);
+        updateTaskStatusBar(data.task.status, data.task.kind, data.task.exit_code, data.task.queue_len || 0);
+      }
+    } catch (err) {
+      toast("Cancel failed: " + err.message, 3500);
+    }
   }
 
   async function pickNative(mode, targetInputId) {
@@ -242,6 +308,7 @@
   }
 
   let _pollTimer = null;
+  let _lastTaskId = 0;
   async function startUiTask(kindOverride) {
     const kind = kindOverride || $("task-kind").value;
     const payload = {
@@ -257,12 +324,7 @@
       export_project: $("opt-export").checked,
       allow_replay: $("opt-replay").checked,
     };
-    lastTaskResultPath = "";
-    $("btn-hub-open-folder").hidden = true;
     try {
-      $("task-log").textContent = "Starting " + kind + " ...\n";
-      $("btn-run-task").disabled = true;
-      updateTaskStatusBar("running", kind, null);
       const endpoint = kind === "engines_install" ? "/api/engines/install" : "/api/task/start";
       const res = await fetch(endpoint, {
         method: "POST",
@@ -271,11 +333,27 @@
       });
       const data = await res.json();
       if (!data.ok) throw new Error(data.error || "Failed to start task");
+      const snap = data.task || {};
+      if (snap.queued) {
+        renderTaskQueue(snap.queue || []);
+        updateTaskStatusBar(snap.status, snap.kind, snap.exit_code, snap.queue_len || 0);
+        toast("Queued " + kind + " (#" + snap.enqueued_id + ", pos " + snap.enqueued_position + ")", 2800);
+        return;
+      }
+      lastTaskResultPath = "";
+      $("btn-hub-open-folder").hidden = true;
+      $("task-log").textContent = "Starting " + kind + " ...\n";
+      $("btn-run-task").textContent = "Queue Task";
+      $("btn-cancel-task").hidden = false;
+      _lastTaskId = snap.id || 0;
+      updateTaskStatusBar("running", kind, null, snap.queue_len || 0);
+      renderTaskQueue(snap.queue || []);
       pollTask(0);
     } catch (err) {
-      $("btn-run-task").disabled = false;
+      $("btn-run-task").textContent = "Run Task";
+      $("btn-cancel-task").hidden = true;
       $("task-status").textContent = "error";
-      updateTaskStatusBar("error", kind, 2);
+      updateTaskStatusBar("error", kind, 2, 0);
       $("task-log").textContent += "ERROR: " + err.message + "\n";
       toast("Task failed to start: " + err.message, 4000);
     }
@@ -286,19 +364,43 @@
     try {
       const res = await fetch("/api/task/status?offset=" + offset);
       const snap = await res.json();
-      $("task-status").textContent = snap.status + (snap.exit_code != null ? " (exit " + snap.exit_code + ")" : "");
-      updateTaskStatusBar(snap.status, snap.kind, snap.exit_code);
-      if (snap.log_lines && snap.log_lines.length) {
-        const box = $("task-log");
-        box.textContent += snap.log_lines.join("\n") + "\n";
-        box.scrollTop = box.scrollHeight;
+      const qLen = snap.queue_len || 0;
+      renderTaskQueue(snap.queue || []);
+      $("task-status").textContent = snap.status + (snap.exit_code != null ? " (exit " + snap.exit_code + ")" : "") + (qLen ? " (+" + qLen + " queued)" : "");
+      updateTaskStatusBar(snap.status, snap.kind, snap.exit_code, qLen);
+      let readOffset = offset;
+      if (snap.id && _lastTaskId && snap.id !== _lastTaskId) {
+        _lastTaskId = snap.id;
+        $("task-log").textContent = "Starting queued " + snap.kind + " (#" + snap.id + ") ...\n";
+        readOffset = 0;
+      } else if (snap.id) {
+        _lastTaskId = snap.id;
       }
-      const nextOffset = snap.log_total || offset;
+      if (readOffset === 0 && offset > 0) {
+        const freshRes = await fetch("/api/task/status?offset=0");
+        const fresh = await freshRes.json();
+        if (fresh.log_lines && fresh.log_lines.length) {
+          const box = $("task-log");
+          box.textContent += fresh.log_lines.join("\n") + "\n";
+          box.scrollTop = box.scrollHeight;
+        }
+        readOffset = fresh.log_total || 0;
+      } else {
+        if (snap.log_lines && snap.log_lines.length) {
+          const box = $("task-log");
+          box.textContent += snap.log_lines.join("\n") + "\n";
+          box.scrollTop = box.scrollHeight;
+        }
+        readOffset = snap.log_total || offset;
+      }
       if (snap.status === "running") {
-        _pollTimer = setTimeout(() => pollTask(nextOffset), 350);
+        $("btn-run-task").textContent = "Queue Task";
+        $("btn-cancel-task").hidden = false;
+        _pollTimer = setTimeout(() => pollTask(readOffset), 350);
         return;
       }
-      $("btn-run-task").disabled = false;
+      $("btn-run-task").textContent = "Run Task";
+      $("btn-cancel-task").hidden = true;
       refreshDoctorBadge();
       if (snap.result_path) {
         lastTaskResultPath = snap.result_path;
@@ -324,8 +426,12 @@
         if (state.view === "audit") { loadAudit(); }
         toast("Completed " + snap.kind + "! Audit reports updated.", 4500);
       }
+      if (qLen > 0) {
+        _pollTimer = setTimeout(() => pollTask(0), 250);
+      }
     } catch (err) {
-      $("btn-run-task").disabled = false;
+      $("btn-run-task").textContent = "Run Task";
+      $("btn-cancel-task").hidden = true;
       _pollTimer = null;
     }
   }
@@ -1239,6 +1345,7 @@
     $("btn-hub-open-folder").addEventListener("click", () => openOutputFolder(lastTaskResultPath));
     $("task-kind").addEventListener("change", syncTaskFormUI);
     $("btn-run-task").addEventListener("click", () => startUiTask());
+    $("btn-cancel-task").addEventListener("click", () => cancelUiTask(null));
     syncTaskFormUI();
 
     const dz = $("dropzone");

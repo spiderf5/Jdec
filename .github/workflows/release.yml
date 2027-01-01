@@ -32,10 +32,28 @@ jobs:
           python scripts/verify_engine_bundle.py --verify engines
 
       - name: Build Python wheel and Windows desktop installers
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASS: ${{ secrets.WINDOWS_SIGN_PASS }}
+          WINDOWS_SIGN_TIMESTAMP: ${{ secrets.WINDOWS_SIGN_TIMESTAMP }}
         run: |
           python -m pip install --upgrade pip wheel
           python -m pip wheel . -w dist --no-deps
-          python scripts/build_desktop.py --installer
+          $extraArgs = @("--installer")
+          $pfxPath = $null
+          if ($env:WINDOWS_SIGN_PFX_BASE64) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "jdec-codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+            $extraArgs += @("--sign-pfx", $pfxPath)
+            if ($env:WINDOWS_SIGN_PASS) { $extraArgs += @("--sign-pass", $env:WINDOWS_SIGN_PASS) }
+            if ($env:WINDOWS_SIGN_TIMESTAMP) { $extraArgs += @("--sign-timestamp", $env:WINDOWS_SIGN_TIMESTAMP) }
+          }
+          try {
+            python scripts/build_desktop.py @extraArgs
+          } finally {
+            if ($pfxPath -and (Test-Path $pfxPath)) { Remove-Item -Force $pfxPath }
+          }
 
       - name: Compute SHA256SUMS
         shell: pwsh

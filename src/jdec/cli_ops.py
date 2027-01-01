@@ -81,6 +81,8 @@ def cmd_indy(args: argparse.Namespace) -> int:
         print(f"lambda targets     : {st.get('resolved_targets', 0)} of {st['sites']} site(s)")
         print(f"concat templates   : {st.get('resolved_concat', 0)} (StringConcatFactory recipe)")
         print(f"record components  : {st.get('resolved_record', 0)} (ObjectMethods component list)")
+        print(f"switch labels      : {st.get('resolved_switch', 0)} (SwitchBootstraps static case labels)")
+        print(f"custom BSM sites   : {st.get('custom_bsm_sites', 0)}")
         print(f"payload recovered  : {st.get('payload_sites', 0)} of {st['sites']} site(s)")
         print(f"unresolved         : {st.get('unresolved_sites', 0)} (bootstrap carries no readable constant)")
         histogram = ";".join(
@@ -103,6 +105,7 @@ def cmd_indy(args: argparse.Namespace) -> int:
             "stats": st,
             "per_owner": result["per_owner"],
             "per_name": result["per_name"],
+            "custom_owners": result.get("custom_owners", {}),
             "sample": [
                 {
                     "cls": c,
@@ -112,8 +115,10 @@ def cmd_indy(args: argparse.Namespace) -> int:
                             "name": s.name,
                             "desc": s.desc,
                             "bsm": ({"owner": s.bsm.owner, "name": s.bsm.name, "kind": s.bsm.kind} if s.bsm else None),
+                            "custom_bsm": BM.is_custom_bsm(s),
                             "target": BM.resolve_target(s),
                             "payload": BM.resolve_site(s),
+                            "switch": BM.resolve_switch(s),
                             "dynargs": repr(s.dynargs),
                         }
                         for s in sites

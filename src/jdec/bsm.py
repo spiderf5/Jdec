@@ -70,8 +70,12 @@ def _const(cf, idx):
     tag, payload = e
     if tag == CF.C_INTEGER:
         return ("lit", struct.unpack(">i", bytes(payload[0]))[0])
+    if tag == CF.C_FLOAT:
+        return ("lit", struct.unpack(">f", bytes(payload[0]))[0])
     if tag == CF.C_LONG:
         return ("lit", struct.unpack(">q", bytes(payload[0]))[0])
+    if tag == CF.C_DOUBLE:
+        return ("lit", struct.unpack(">d", bytes(payload[0]))[0])
     if tag == CF.C_STRING:
         return ("lit", _utf8(cf, payload[0]) or "")
     if tag == CF.C_CLASS:
@@ -82,6 +86,12 @@ def _const(cf, idx):
         return ("mh", {"kind": kind, "owner": owner, "name": name, "desc": desc})
     if tag == CF.C_METHOD_TYPE:
         return ("mt", _utf8(cf, payload[0]))
+    if tag == CF.C_DYNAMIC:
+        bsm_idx, nat_idx = payload
+        nat = cf.cp[nat_idx] if 0 < nat_idx < len(cf.cp) else None
+        cname = _utf8(cf, nat[1][0]) if nat and nat[0] == CF.C_NAME_AND_TYPE else "?"
+        cdesc = _utf8(cf, nat[1][1]) if nat and nat[0] == CF.C_NAME_AND_TYPE else "?"
+        return ("condy", {"bsm_index": bsm_idx, "name": cname, "desc": cdesc})
     return ("?", None)
 
 
@@ -305,6 +315,45 @@ def enum_sites(cf, bsm_cache: dict | None = None) -> list[IndySite]:
 
 CONCAT_OWNER = "java/lang/invoke/StringConcatFactory"
 RECORD_OWNER = "java/lang/runtime/ObjectMethods"
+SWITCH_OWNER = "java/lang/runtime/SwitchBootstraps"
+CONST_OWNER = "java/lang/invoke/ConstantBootstraps"
+
+_STANDARD_BSM_OWNERS = frozenset({
+    "java/lang/invoke/LambdaMetafactory",
+    CONCAT_OWNER,
+    RECORD_OWNER,
+    SWITCH_OWNER,
+    CONST_OWNER,
+})
+
+
+def resolve_switch(site: "IndySite") -> dict | None:
+    """Recover static case labels of a SwitchBootstraps typeSwitch/enumSwitch site."""
+    bsm = getattr(site, "bsm", None)
+    if not bsm or (bsm.owner or "") != SWITCH_OWNER:
+        return None
+    labels: list[dict] = []
+    for arg in getattr(bsm, "args", []):
+        if not (isinstance(arg, tuple) and len(arg) == 2):
+            continue
+        akind, aval = arg
+        if akind in ("cls", "lit"):
+            labels.append({"kind": akind, "value": aval})
+        elif akind == "condy":
+            labels.append({"kind": "condy", "value": aval})
+    return {
+        "family": "switch",
+        "owner": bsm.owner,
+        "bootstrap": bsm.name,
+        "labels": labels,
+    }
+
+
+def is_custom_bsm(site: "IndySite") -> bool:
+    """True when an invokedynamic site points at a non-JDK bootstrap class."""
+    bsm = getattr(site, "bsm", None)
+    owner = (bsm.owner or "") if bsm else ""
+    return bool(owner) and owner not in _STANDARD_BSM_OWNERS and "LambdaMetafactory" not in owner
 
 
 def resolve_concat(site: "IndySite") -> dict | None:
@@ -408,10 +457,11 @@ def scan_jar(jar: Path, limit: int = 0) -> dict:
     """整个 jar 的 indy 站点普查：统计 + 逐类站点。"""
     stats = {"classes": 0, "classes_with_bsm": 0, "classes_with_sites": 0,
              "sites": 0, "bsm_total": 0, "resolved_targets": 0,
-             "resolved_concat": 0, "resolved_record": 0, "payload_sites": 0,
-             "unresolved_sites": 0}
+             "resolved_concat": 0, "resolved_record": 0, "resolved_switch": 0,
+             "custom_bsm_sites": 0, "payload_sites": 0, "unresolved_sites": 0}
     per_owner: dict[str, int] = {}
     per_name: dict[str, int] = {}
+    custom_owners: dict[str, int] = {}
     out = []
     with zipfile.ZipFile(jar) as zf:
         for info in zf.infolist():
@@ -435,12 +485,18 @@ def scan_jar(jar: Path, limit: int = 0) -> dict:
                 owner = s.bsm.owner if s.bsm else "?"
                 per_owner[owner] = per_owner.get(owner, 0) + 1
                 per_name[s.name] = per_name.get(s.name, 0) + 1
+                if is_custom_bsm(s):
+                    stats["custom_bsm_sites"] += 1
+                    custom_owners[owner] = custom_owners.get(owner, 0) + 1
                 # Count each family separately: a lambda target, a concat
                 # template and a record component list are different payloads.
                 payload = resolve_site(s)
                 if not payload:
-                    # e.g. SwitchBootstraps carries only a type descriptor, so
-                    # there is no constant to recover. Counted, not hidden.
+                    # Preserve the 3-family M3 partition (`payload_sites` +
+                    # `unresolved_sites` == `sites`); still report switch
+                    # labels separately for static inspection.
+                    if resolve_switch(s) is not None:
+                        stats["resolved_switch"] += 1
                     stats["unresolved_sites"] += 1
                     continue
                 stats["payload_sites"] += 1
@@ -454,4 +510,4 @@ def scan_jar(jar: Path, limit: int = 0) -> dict:
             if limit and len(out) < limit:
                 out.append((cf.name, sites))
     return {"stats": stats, "per_owner": per_owner, "per_name": per_name,
-            "sample": out}
+            "custom_owners": custom_owners, "sample": out}

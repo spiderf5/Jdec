@@ -2,17 +2,81 @@
 
 from __future__ import annotations
 
+import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import webbrowser
 from pathlib import Path
 
 from . import config as CFG
+
+
+def instance_file() -> Path:
+    return CFG.app_data_dir() / "desktop_instance.json"
+
+
+def _write_instance_record(url: str, port: int, token: str) -> Path:
+    p = instance_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(
+        json.dumps({"pid": os.getpid(), "port": port, "url": url, "token": token}),
+        encoding="utf-8",
+    )
+    return p
+
+
+def _clear_instance_record(token: str) -> None:
+    p = instance_file()
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if data.get("token") == token:
+                p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def try_forward_to_existing_instance(target: Path | None) -> str | None:
+    """Forward *target* to an already-running desktop instance, returning its URL on hit."""
+    p = instance_file()
+    if not p.is_file():
+        return None
+    try:
+        info = json.loads(p.read_text(encoding="utf-8"))
+        port = int(info.get("port") or 0)
+        token = str(info.get("token") or "")
+        url = str(info.get("url") or "")
+        if not port or not token or not url.startswith("http://127.0.0.1:"):
+            return None
+        payload = json.dumps({"path": str(target.resolve()) if target and target.exists() else ""}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/instance/open",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Jdec-Instance-Token": token,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            if resp.status == 200:
+                body = json.loads(resp.read().decode("utf-8"))
+                if body.get("ok"):
+                    return str(body.get("url") or url)
+    except (OSError, ValueError, urllib.error.URLError):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return None
 
 
 def find_app_browser() -> str | None:
@@ -67,9 +131,12 @@ def launch_desktop(
     port: int = 0,
     open_browser: bool = True,
     force_browser: bool = False,
+    enable_tray: bool | None = None,
+    single_instance: bool | None = None,
 ) -> int:
     """Start the local desktop workbench server and open an app window or browser."""
     from . import web
+    from .desktop_tray import DesktopTray
 
     logger = CFG.get_logger()
     logger.info("Starting jdec desktop (target=%s, port=%s)", target, port)
@@ -79,11 +146,37 @@ def launch_desktop(
         if resolved_target.exists():
             CFG.add_recent(resolved_target)
 
+    use_single = (
+        single_instance
+        if single_instance is not None
+        else (not os.environ.get("JDEC_ALLOW_MULTI_INSTANCE"))
+    )
+    if use_single:
+        forwarded_url = try_forward_to_existing_instance(resolved_target)
+        if forwarded_url:
+            logger.info("Forwarded target=%s to existing instance at %s", resolved_target, forwarded_url)
+            if open_browser:
+                try:
+                    webbrowser.open(forwarded_url)
+                except Exception:
+                    pass
+            return 0
+
+    instance_token = secrets.token_urlsafe(24)
     server, session, url = web.start_session_server(work_dir=resolved_target, port=port)
+    session.instance_token = instance_token
+    if use_single:
+        _write_instance_record(url, int(server.server_address[1]), instance_token)
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()
     logger.info("Workbench listening on %s", url)
     print(f"jdec desktop listening at: {url}")
+
+    tray: DesktopTray | None = None
+    use_tray = enable_tray if enable_tray is not None else open_browser
+    if use_tray and DesktopTray.supported():
+        tray = DesktopTray(url, on_exit=session.shutdown_event.set)
+        tray.start()
 
     tmp_profile: Path | None = None
     try:
@@ -125,6 +218,10 @@ def launch_desktop(
         logger.info("Desktop interrupted by user")
     finally:
         logger.info("Shutting down workbench server")
+        if tray is not None:
+            tray.stop()
+        if use_single:
+            _clear_instance_record(instance_token)
         server.shutdown()
         server.server_close()
         if tmp_profile is not None:
