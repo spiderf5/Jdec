@@ -1672,13 +1672,6 @@ class Models:
             if name == "iterator":
                 return Obj("java/util/Iterator",
                            {"items": list(items), "pos": 0})
-            if name == "listIterator":
-                start_idx = as_int(args[0]) if args else 0
-                if not 0 <= start_idx <= len(items):
-                    raise JavaThrow("java/lang/IndexOutOfBoundsException",
-                                    f"Index {start_idx}, length {len(items)}")
-                return Obj("java/util/ListIterator",
-                           {"items": list(items), "pos": start_idx})
         if cls in ("java/util/Iterator", "java/util/ListIterator") and isinstance(receiver, Obj):
             items = receiver.fields.setdefault("items", [])
             pos = receiver.fields.setdefault("pos", 0)
@@ -1781,13 +1774,6 @@ class Models:
             if name == "iterator":
                 return Obj("java/util/Iterator",
                            {"items": list(items), "pos": 0})
-            if name == "listIterator":
-                start_idx = as_int(args[0]) if args else 0
-                if not 0 <= start_idx <= len(items):
-                    raise JavaThrow("java/lang/IndexOutOfBoundsException",
-                                    f"Index {start_idx}, length {len(items)}")
-                return Obj("java/util/ListIterator",
-                           {"items": list(items), "pos": start_idx})
         if cls == "java/util/StringTokenizer" and isinstance(receiver, Obj):
             tokens = receiver.fields.setdefault("tokens", None)
             if tokens is None:

@@ -281,3 +281,17 @@ def test_hmcl_discovered_ir_and_interp_fixes() -> None:
         check("Math.floor(Opaque) raises Unsupported instead of TypeError", False)
     except Unsupported:
         check("Math.floor(Opaque) raises Unsupported instead of TypeError", True)
+
+    # Set and Deque must NOT expose listIterator (List-only in Java)
+    for non_list in ("java/util/HashSet", "java/util/ArrayDeque"):
+        try:
+            m.invoke(eng, non_list, "listIterator", "()Ljava/util/ListIterator;", Obj(non_list, {"items": []}), [])
+            check(f"{non_list} rejects listIterator", False)
+        except Unsupported:
+            check(f"{non_list} rejects listIterator", True)
+
+    # _expand_cp splits joined pathsep strings and preserves existing literal paths
+    import os
+    from jdec.cli_verify import _expand_cp
+    joined = f"alpha.jar{os.pathsep}beta.jar"
+    check("_expand_cp splits joined pathsep entries", _expand_cp([joined, "gamma.jar"]) == ["alpha.jar", "beta.jar", "gamma.jar"])

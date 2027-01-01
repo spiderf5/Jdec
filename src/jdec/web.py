@@ -404,15 +404,17 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/instance/open":
+            # Read bounded body first so Windows loopback does not reset the
+            # socket before the client reads a 403 error response.
+            data = self._read_json_body(allow_empty=True)
+            if data is None:
+                return
             if self.session is None or not self.session.instance_token:
                 self.send_error(403, "instance forwarding disabled")
                 return
             provided = (self.headers.get("X-Jdec-Instance-Token") or "").strip()
             if not provided or not hmac.compare_digest(provided, self.session.instance_token):
                 self.send_error(403, "invalid instance token")
-                return
-            data = self._read_json_body(allow_empty=True)
-            if data is None:
                 return
             raw_p = (data.get("path") or "").strip()
             if raw_p:

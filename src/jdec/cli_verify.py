@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import tempfile
 import zipfile
@@ -12,6 +13,26 @@ from pathlib import Path
 from . import classfile as CF
 from . import container as CT
 from .probe import profile_jar
+
+
+def _expand_cp(raw_cp) -> list[str]:
+    """Expand repeatable ``--cp`` args, splitting on ``os.pathsep`` when needed.
+
+    Preserves a literal entry if it exists on disk (e.g. a filename containing
+    ``;`` on POSIX), while allowing ``--cp "a.jar;b.jar"`` to work cleanly.
+    """
+    if not raw_cp:
+        return []
+    out: list[str] = []
+    for entry in raw_cp:
+        s = str(entry).strip()
+        if not s:
+            continue
+        if Path(s).exists() or os.pathsep not in s:
+            out.append(s)
+        else:
+            out.extend(part.strip() for part in s.split(os.pathsep) if part.strip())
+    return out
 
 
 def _dir_to_jar(src: Path, dest: Path) -> Path:
@@ -224,7 +245,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not p.exists():
         print(f"no such file: {p}")
         return 2
-    cp = list(args.cp or ())
+    cp = _expand_cp(args.cp)
     if getattr(args, "siblings", False):
         for sib in sorted(p.parent.glob("*.jar")):
             if sib.resolve() != p.resolve() and str(sib) not in cp:
@@ -321,10 +342,11 @@ def cmd_behave(args: argparse.Namespace) -> int:
         for ex in der.examples:
             print(f"  - {ex}")
         cases = cases + der.cases
+        cp_list = _expand_cp(args.cp)
         if args.stable and cases:
             repeat = max(2, int(getattr(args, "repeat", 2) or 2))
             try:
-                kept, why = CS.stabilise(cases, orig, classpath=args.cp or (), sandbox=sandbox, repeat=repeat)
+                kept, why = CS.stabilise(cases, orig, classpath=cp_list, sandbox=sandbox, repeat=repeat)
             except Exception as exc:  # noqa: BLE001 - reported, not retried
                 print(str(exc))
                 return 2
@@ -339,9 +361,10 @@ def cmd_behave(args: argparse.Namespace) -> int:
     diffs: list[str] = []
     gate_failed = False
     rep = None
+    cp_list = _expand_cp(args.cp)
     if engine in ("jvm", "both"):
         try:
-            rep = BH.compare(orig, rewritten, cases, classpath=args.cp or (), sandbox=sandbox)
+            rep = BH.compare(orig, rewritten, cases, classpath=cp_list, sandbox=sandbox)
         except Exception as exc:  # noqa: BLE001 - reported, not retried
             print(str(exc))
             return 2
@@ -386,7 +409,7 @@ def cmd_behave(args: argparse.Namespace) -> int:
         if not rows:
             print("interp    : needs --from (the rewritten-method list); there is nothing to execute")
             return 2
-        interp_rep = ID.compare_rows(orig, rewritten, rows, trials=args.trials, classpath=args.cp or ())
+        interp_rep = ID.compare_rows(orig, rewritten, rows, trials=args.trials, classpath=cp_list)
         print(interp_rep.summary())
         diffs += [d.describe() for d in interp_rep.diff]
         cov_i = CS.coverage(rows, ID.outcomes(interp_rep))

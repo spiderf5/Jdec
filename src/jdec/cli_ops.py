@@ -316,6 +316,7 @@ def cmd_rename(args: argparse.Namespace) -> int:
 
 def cmd_deflat(args: argparse.Namespace) -> int:
     from . import deflat
+    from .cli_verify import _expand_cp
     p = Path(args.input)
     if not p.is_file():
         print(f"no such file: {p}")
@@ -325,7 +326,7 @@ def cmd_deflat(args: argparse.Namespace) -> int:
     stats = deflat.deflat_jar(
         p, out, verify_output=not args.no_verify,
         strip_frames=args.strip_frames, recompute_frames=args.recompute_frames,
-        ir_rewrite=ir, classpath=args.cp or (), check_reasons=not args.no_reasons,
+        ir_rewrite=ir, classpath=_expand_cp(args.cp), check_reasons=not args.no_reasons,
         jobs=getattr(args, "jobs", 1) or 0,
     )
     if stats.get("frames_rebuilt"):
