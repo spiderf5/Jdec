@@ -381,6 +381,21 @@ body.wrap .line-code { white-space: pre-wrap; word-break: break-word; }
 .statusbar { display: flex; align-items: center; gap: 14px; padding: 0 12px; background: #0c1219; border-top: 1px solid var(--border); color: var(--faint); font: 10.5px var(--mono); }
 .status-spacer { flex: 1; }
 .status-item { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status-task-pill {
+  padding: 2px 8px; border: 1px solid var(--border); border-radius: 3px;
+  background: var(--panel); color: var(--accent); font: 10px var(--mono); cursor: pointer;
+}
+.status-task-pill.running { border-color: rgba(77,141,255,0.6); color: var(--accent); }
+.status-task-pill.error { border-color: rgba(224,108,117,0.55); color: var(--danger); }
+body.window-drag::after {
+  content: "Drop .jar or .class to load in jdec";
+  position: fixed; inset: 10px; z-index: 95;
+  display: flex; align-items: center; justify-content: center;
+  border: 2px dashed var(--accent); border-radius: 8px;
+  background: rgba(12, 18, 25, 0.85); color: var(--text-strong);
+  font: 600 15px var(--sans); pointer-events: none;
+}
+.check-grid label.dimmed { opacity: 0.42; }
 
 .toast {
   position: fixed; right: 16px; bottom: 40px; z-index: 80;

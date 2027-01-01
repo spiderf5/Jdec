@@ -101,6 +101,7 @@ def launch_desktop(
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
+                "--disable-features=msEdgeSidebarV2",
                 "--window-size=1360,880",
             ]
             t0 = time.monotonic()

@@ -1,4 +1,4 @@
-"""Background task runner, native file dialogs, and diagnostics export for jdec Web/Desktop UI."""
+"""Background task runner, native file/folder helpers, and diagnostics export for jdec Web/Desktop UI."""
 
 from __future__ import annotations
 
@@ -16,6 +16,13 @@ from pathlib import Path
 
 from . import config as CFG
 from . import engines as EN
+
+
+def _parse_cp_list(raw_cp: str) -> list[str]:
+    if not raw_cp:
+        return []
+    parts = [p.strip() for p in raw_cp.replace(";", os.pathsep).split(os.pathsep) if p.strip()]
+    return parts
 
 
 class _LineCapture(io.TextIOBase):
@@ -54,7 +61,7 @@ class _LineCapture(io.TextIOBase):
 
 
 class TaskManager:
-    """Thread-safe single-job runner powering UI pipeline/decompile/engine actions."""
+    """Thread-safe single-job runner powering UI deobf/decompile/engine actions."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -149,15 +156,13 @@ class TaskManager:
 
     def _dispatch(self, kind: str, params: dict) -> tuple[int, str | None]:
         from types import SimpleNamespace
-        from . import cli_args as CA
         from . import cli_commands as CM
         from . import decompile as DC
         from . import ghidra_engine as GE
         from . import pipeline as PIPE
 
         settings = CFG.load_settings()
-        engines_dir = Path(params.get("engines_dir") or settings.get("engines_dir") or CA.DEFAULT_ENGINES_DIR)
-
+        engines_dir = Path(params.get("engines_dir") or settings.get("engines_dir") or CM.DEFAULT_ENGINES_DIR)
         if kind == "engines_install":
             print(f"Ensuring decompiler engines in {engines_dir} ...")
             missing = EN.ensure_engines(engines_dir)
@@ -165,7 +170,7 @@ class TaskManager:
                 if not GE.find_ghidra(engines_dir=engines_dir):
                     print("Downloading Ghidra Headless ...")
                     GE.download_ghidra(engines_dir)
-            for k, eng in EN.ENGINES.items():
+            for _k, eng in EN.ENGINES.items():
                 print(f"  {eng.label:<20}: {'available' if eng.available(engines_dir) else 'MISSING'}")
             return (1 if missing else 0), None
 
@@ -176,37 +181,14 @@ class TaskManager:
         if not target.exists():
             raise FileNotFoundError(f"Target does not exist: {target}")
 
+        raw_out = str(params.get("output") or "").strip()
+        cp_str = str(params.get("cp") or "")
+        cp_list = _parse_cp_list(cp_str)
+        jobs = int(params.get("jobs") or settings.get("jobs") or 0)
+        memory = str(params.get("memory") or settings.get("memory") or "2g")
+
         if kind == "probe":
             return CM.cmd_probe(SimpleNamespace(input=str(target))), str(target)
-
-        if kind == "natives":
-            out_dir = Path(params.get("output") or (target.parent / f"{target.stem}_natives"))
-            rc = CM.cmd_natives(SimpleNamespace(
-                input=str(target),
-                output=str(out_dir),
-                libs_jar=None,
-                libs_dir=None,
-                no_decl=False,
-                decompile=False,
-                ghidra=None,
-                fetch_ghidra=False,
-                mappings_tsv=None,
-                engines_dir=str(engines_dir),
-            ))
-            return rc, str(out_dir)
-
-        if kind == "analyze":
-            out_dir = Path(params.get("output") or (target.parent / f"{target.stem}_analysis"))
-            rc = CM.cmd_analyze(SimpleNamespace(
-                input=str(target),
-                output=str(out_dir),
-                mc_version=(params.get("mc_version") or None),
-                mappings=None,
-                mapping_set=(params.get("mapping_set") or "auto"),
-                no_invert=False,
-                limit=0,
-            ))
-            return rc, str(out_dir)
 
         if kind == "ircheck":
             return CM.cmd_ircheck(SimpleNamespace(
@@ -214,24 +196,80 @@ class TaskManager:
             )), str(target)
 
         if kind == "verify":
-            raw_cp = str(params.get("cp") or "")
-            cp_list = [p.strip() for p in raw_cp.split(os.pathsep) if p.strip()] if raw_cp else []
             return CM.cmd_verify(SimpleNamespace(
                 input=str(target), cp=cp_list, siblings=False, limit=0,
                 show=10, java=None, timeout=900, focus=None,
                 allow_unresolved=True, allow_skipped=False, json=None,
             )), str(target)
 
+        if kind == "deflat":
+            out_jar = Path(raw_out) if raw_out else target.with_name(f"{target.stem}_deflat{target.suffix}")
+            out_jar.parent.mkdir(parents=True, exist_ok=True)
+            rc = CM.cmd_deflat(SimpleNamespace(
+                input=str(target), output=str(out_jar), cp=cp_list,
+                no_verify=False, byte_patch=False, strip_frames=False,
+                recompute_frames=False, no_reasons=False, rewritten=None, jobs=jobs,
+            ))
+            if out_jar.is_file():
+                CFG.add_recent(out_jar, kind="jar")
+            return rc, str(out_jar)
+
+        if kind == "devirt":
+            out_jar = Path(raw_out) if raw_out else target.with_name(f"{target.stem}_devirt{target.suffix}")
+            out_jar.parent.mkdir(parents=True, exist_ok=True)
+            rc = CM.cmd_devirt(SimpleNamespace(
+                input=str(target), output=str(out_jar), pool=None,
+                no_verify=False, cp=cp_list,
+            ))
+            if out_jar.is_file():
+                CFG.add_recent(out_jar, kind="jar")
+            return rc, str(out_jar)
+
+        if kind == "opspool":
+            out_tsv = Path(raw_out) if raw_out else (target.parent / f"{target.stem}_ops_pool.tsv")
+            out_tsv.parent.mkdir(parents=True, exist_ok=True)
+            rc = CM.cmd_ops_pool(SimpleNamespace(input=str(target), output=str(out_tsv)))
+            return rc, str(out_tsv)
+
+        if kind == "recover":
+            out_dir = Path(raw_out) if raw_out else (target.parent / f"{target.stem}_recovered")
+            rc = CM.cmd_recover(SimpleNamespace(
+                input=str(target), output=str(out_dir), cp=cp_str, java=None,
+                limit=0, stop_on_error=False, cp_file=None, timeout=120,
+                with_stubs=True, from_frida=None,
+                execute=bool(params.get("allow_replay", False)),
+                no_sandbox=bool(params.get("no_sandbox", False)),
+                rewrite_src=None,
+            ))
+            return rc, str(out_dir)
+
+        if kind == "natives":
+            out_dir = Path(raw_out) if raw_out else (target.parent / f"{target.stem}_natives")
+            rc = CM.cmd_natives(SimpleNamespace(
+                input=str(target), output=str(out_dir),
+                libs_jar=None, libs_dir=None, no_decl=False, decompile=False,
+                ghidra=None, fetch_ghidra=False, mappings_tsv=None,
+                engines_dir=str(engines_dir),
+            ))
+            return rc, str(out_dir)
+
+        if kind == "analyze":
+            out_dir = Path(raw_out) if raw_out else (target.parent / f"{target.stem}_analysis")
+            rc = CM.cmd_analyze(SimpleNamespace(
+                input=str(target), output=str(out_dir),
+                mc_version=(params.get("mc_version") or None),
+                mappings=None, mapping_set=(params.get("mapping_set") or "auto"),
+                no_invert=False, limit=0,
+            ))
+            return rc, str(out_dir)
+
         if kind == "decompile":
-            out_dir = Path(params.get("output") or (target.parent / f"{target.stem}_out"))
+            out_dir = Path(raw_out) if raw_out else (target.parent / f"{target.stem}_out")
             print(f"Decompiling {target} -> {out_dir}")
             EN.ensure_engines(engines_dir, quiet=False)
             rep = DC.decompile(
-                target,
-                out_dir,
-                engines_dir=engines_dir,
-                jobs=int(params.get("jobs") or settings.get("jobs") or 0),
-                memory=str(params.get("memory") or settings.get("memory") or "2g"),
+                target, out_dir, engines_dir=engines_dir,
+                jobs=jobs, memory=memory,
                 verify_all=bool(params.get("verify_all", False)),
             )
             DC.write_report(rep, out_dir)
@@ -239,11 +277,9 @@ class TaskManager:
             return DC.decompile_exit_code(rep), str(out_dir)
 
         if kind == "auto":
-            out_dir = Path(params.get("output") or (target.parent / f"{target.stem}_auto"))
+            out_dir = Path(raw_out) if raw_out else (target.parent / f"{target.stem}_auto")
             res = PIPE.run_pipeline(
-                target=target,
-                out_dir=out_dir,
-                engines_dir=engines_dir,
+                target=target, out_dir=out_dir, engines_dir=engines_dir,
                 mc_version=(params.get("mc_version") or None),
                 mapping_set=(params.get("mapping_set") or "auto"),
                 no_deflat=bool(params.get("no_deflat", False)),
@@ -251,15 +287,34 @@ class TaskManager:
                 allow_replay=bool(params.get("allow_replay", False)),
                 no_natives=bool(params.get("no_natives", False)),
                 no_analyze=bool(params.get("no_analyze", False)),
-                jobs=int(params.get("jobs") or settings.get("jobs") or 0),
+                jobs=jobs,
                 export_project=bool(params.get("export_project", False)),
                 compile_verify=bool(params.get("compile", False)),
-                cp=str(params.get("cp") or ""),
+                cp=cp_str,
             )
             CFG.add_recent(out_dir, kind="dir")
             return res.exit_code, str(out_dir)
 
         raise ValueError(f"Unknown task kind: {kind}")
+
+
+def open_folder_native(path: Path) -> Path:
+    """Open *path* (or its parent if it is a file) in the OS file explorer."""
+    target = Path(path).resolve()
+    folder = target if target.is_dir() else target.parent
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Directory does not exist: {folder}")
+    if os.environ.get("JDEC_NO_OS_OPEN"):
+        return folder
+    if os.name == "nt":
+        os.startfile(str(folder))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(folder)])
+    else:
+        opener = shutil.which("xdg-open")
+        if opener:
+            subprocess.Popen([opener, str(folder)])
+    return folder
 
 
 def pick_path_native(mode: str = "file") -> str | None:
@@ -270,7 +325,7 @@ def pick_path_native(mode: str = "file") -> str | None:
             script = (
                 "Add-Type -AssemblyName System.Windows.Forms; "
                 "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
-                "$d.Description = 'Select Decompiled Workspace Directory'; "
+                "$d.Description = 'Select Decompiled Workspace or Output Directory'; "
                 "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPath }"
             )
         else:

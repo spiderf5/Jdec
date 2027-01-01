@@ -12,9 +12,13 @@
     classes: [],
     names: {},
     tags: {},
+    summary: {},
+    workDir: "",
     annotations: {},
     selected: null,
   };
+
+  let lastTaskResultPath = "";
 
   const state = {
     filter: "all",
@@ -151,16 +155,67 @@
     } catch (err) { toast("Open failed: " + err.message, 4000); }
   }
 
-  async function pickNative(mode) {
+  function syncTaskFormUI() {
+    const kind = $("task-kind").value;
+    const hints = {
+      auto: "Auto-derived beside target (<name>_auto)",
+      deflat: "Cleaned JAR (<name>_deflat.jar)",
+      devirt: "Devirtualized JAR (<name>_devirt.jar)",
+      opspool: "Decrypted OPS strings (<name>_ops_pool.tsv)",
+      recover: "Recovered strings directory (<name>_recovered)",
+      decompile: "Decompiled workspace (<name>_out)",
+      analyze: "Analysis directory (<name>_analysis)",
+      natives: "Native triage directory (<name>_natives)",
+      probe: "Not used (prints to task log)",
+      verify: "Not used (prints to task log)",
+      ircheck: "Not used (prints to task log)",
+    };
+    $("task-output").placeholder = hints[kind] || "Auto-derived beside target";
+    Array.prototype.forEach.call(document.querySelectorAll("#task-opts-grid label"), (lbl) => {
+      const grp = lbl.getAttribute("data-opt");
+      const active = (grp === "auto" && kind === "auto") || (grp === "replay" && (kind === "auto" || kind === "recover"));
+      lbl.classList.toggle("dimmed", !active);
+      const inp = lbl.querySelector("input");
+      if (inp) inp.disabled = !active;
+    });
+  }
+
+  function updateTaskStatusBar(status, kind, exitCode) {
+    const pill = $("status-task");
+    if (!status || status === "idle") {
+      pill.hidden = true;
+      return;
+    }
+    pill.hidden = false;
+    pill.className = "status-task-pill " + (status === "running" ? "running" : (status === "error" ? "error" : ""));
+    pill.textContent = status === "running"
+      ? ("running: " + kind)
+      : (kind + ": " + status + (exitCode != null ? " (exit " + exitCode + ")" : ""));
+  }
+
+  async function pickNative(mode, targetInputId) {
     try {
       toast("Opening native selector...");
       const res = await fetch("/api/pick?mode=" + encodeURIComponent(mode));
       const data = await res.json();
       if (data.ok && data.path) {
-        $("hub-path").value = data.path;
+        $(targetInputId || "hub-path").value = data.path;
         toast("Selected: " + data.path);
       }
     } catch (err) { toast("Picker failed: " + err, 3000); }
+  }
+
+  async function openOutputFolder(explicitPath) {
+    try {
+      const res = await fetch("/api/open_folder", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(explicitPath ? { path: explicitPath } : {}),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "Cannot open folder");
+      toast("Opened folder: " + data.folder, 2500);
+    } catch (err) { toast("Open folder failed: " + err.message, 3500); }
   }
 
   async function uploadDroppedFile(file) {
@@ -192,6 +247,7 @@
     const payload = {
       kind: kind,
       target: $("hub-path").value.trim(),
+      output: $("task-output").value.trim(),
       mapping_set: $("task-mapping").value,
       mc_version: $("task-mc-ver").value.trim() || null,
       cp: $("task-cp").value.trim(),
@@ -201,9 +257,12 @@
       export_project: $("opt-export").checked,
       allow_replay: $("opt-replay").checked,
     };
+    lastTaskResultPath = "";
+    $("btn-hub-open-folder").hidden = true;
     try {
       $("task-log").textContent = "Starting " + kind + " ...\n";
       $("btn-run-task").disabled = true;
+      updateTaskStatusBar("running", kind, null);
       const endpoint = kind === "engines_install" ? "/api/engines/install" : "/api/task/start";
       const res = await fetch(endpoint, {
         method: "POST",
@@ -216,6 +275,7 @@
     } catch (err) {
       $("btn-run-task").disabled = false;
       $("task-status").textContent = "error";
+      updateTaskStatusBar("error", kind, 2);
       $("task-log").textContent += "ERROR: " + err.message + "\n";
       toast("Task failed to start: " + err.message, 4000);
     }
@@ -227,6 +287,7 @@
       const res = await fetch("/api/task/status?offset=" + offset);
       const snap = await res.json();
       $("task-status").textContent = snap.status + (snap.exit_code != null ? " (exit " + snap.exit_code + ")" : "");
+      updateTaskStatusBar(snap.status, snap.kind, snap.exit_code);
       if (snap.log_lines && snap.log_lines.length) {
         const box = $("task-log");
         box.textContent += snap.log_lines.join("\n") + "\n";
@@ -239,17 +300,26 @@
       }
       $("btn-run-task").disabled = false;
       refreshDoctorBadge();
+      if (snap.result_path) {
+        lastTaskResultPath = snap.result_path;
+        $("btn-hub-open-folder").hidden = false;
+      }
       if (snap.kind === "engines_install") { openOpsModal(true); }
       if ((snap.status === "done" || snap.status === "partial")
-          && (snap.kind === "auto" || snap.kind === "decompile") && snap.result_path) {
+          && (snap.kind === "auto" || snap.kind === "decompile" || snap.kind === "deflat" || snap.kind === "devirt")
+          && snap.result_path) {
         currentData.selected = null;
         state.bytecodeCache = {};
         state.diffCache = {};
         state.auditLoaded = false;
+        if (snap.kind === "deflat" || snap.kind === "devirt") {
+          $("hub-path").value = snap.result_path;
+        }
         await loadTree();
+        if (state.view === "audit") { loadAudit(); }
         toast("Completed " + snap.kind + "! Workbench updated.", 4500);
       } else if ((snap.status === "done" || snap.status === "partial")
-          && (snap.kind === "natives" || snap.kind === "analyze" || snap.kind === "probe")) {
+          && (snap.kind === "natives" || snap.kind === "analyze" || snap.kind === "probe" || snap.kind === "opspool" || snap.kind === "recover")) {
         state.auditLoaded = false;
         if (state.view === "audit") { loadAudit(); }
         toast("Completed " + snap.kind + "! Audit reports updated.", 4500);
@@ -307,8 +377,10 @@
       currentData.classes = tree.classes || [];
       currentData.names = tree.names || {};
       currentData.tags = tree.tags || {};
+      currentData.summary = tree.summary || {};
+      currentData.workDir = tree.work_dir || "";
       $("target-summary").textContent = tree.target || "target";
-      $("target-summary").title = tree.target || "";
+      $("target-summary").title = tree.work_dir || tree.target || "";
       $("status-target").textContent = (tree.target || "target") + "  /  " + currentData.classes.length + " classes";
       updateCounts();
       applyFilter();
@@ -343,10 +415,18 @@
     $("count-partial").textContent = partial;
     $("count-native").textContent = native;
     $("count-tagged").textContent = tagged;
-    $("appbar-stats").innerHTML = "<span><b>" + currentData.classes.length + "</b> classes</span>"
-      + "<span><b>" + failed + "</b> failed</span>"
-      + "<span><b>" + partial + "</b> partial</span>"
-      + "<span><b>" + native + "</b> native</span>";
+    const sum = currentData.summary || {};
+    const chips = [];
+    if (sum.obfuscator) chips.push("<span><b>" + esc(sum.obfuscator) + "</b></span>");
+    if (sum.unflattened) chips.push("<span><b>" + sum.unflattened + "</b> deflat</span>");
+    if (sum.indy_recovered || sum.pool_recovered) {
+      chips.push("<span><b>" + ((sum.indy_recovered || 0) + (sum.pool_recovered || 0)) + "</b> decrypted</span>");
+    }
+    chips.push("<span><b>" + currentData.classes.length + "</b> classes</span>");
+    chips.push("<span><b>" + failed + "</b> failed</span>");
+    chips.push("<span><b>" + partial + "</b> partial</span>");
+    chips.push("<span><b>" + native + "</b> native</span>");
+    $("appbar-stats").innerHTML = chips.join("");
   }
 
   function applyFilter() {
@@ -1144,25 +1224,50 @@
       catch (err) { toast("Copy failed"); }
     });
     $("btn-wrap").addEventListener("click", () => applyWrap(!state.wrap));
+    $("btn-open-folder").addEventListener("click", () => openOutputFolder(""));
     $("btn-export").addEventListener("click", exportProject);
     $("btn-hub").addEventListener("click", () => { initDesktopSession(); $("hub-modal").hidden = false; });
+    $("status-task").addEventListener("click", () => { $("hub-modal").hidden = false; });
     $("btn-hub-close").addEventListener("click", () => { $("hub-modal").hidden = true; });
     $("hub-modal").addEventListener("click", (event) => {
       if (event.target === $("hub-modal")) $("hub-modal").hidden = true;
     });
-    $("btn-pick-file").addEventListener("click", () => pickNative("file"));
-    $("btn-pick-dir").addEventListener("click", () => pickNative("dir"));
+    $("btn-pick-file").addEventListener("click", () => pickNative("file", "hub-path"));
+    $("btn-pick-dir").addEventListener("click", () => pickNative("dir", "hub-path"));
+    $("btn-pick-output").addEventListener("click", () => pickNative("dir", "task-output"));
     $("btn-hub-open").addEventListener("click", () => openWorkspacePath($("hub-path").value.trim()));
+    $("btn-hub-open-folder").addEventListener("click", () => openOutputFolder(lastTaskResultPath));
+    $("task-kind").addEventListener("change", syncTaskFormUI);
     $("btn-run-task").addEventListener("click", () => startUiTask());
+    syncTaskFormUI();
 
     const dz = $("dropzone");
     dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
     dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
     dz.addEventListener("drop", (e) => {
       e.preventDefault();
+      e.stopPropagation();
       dz.classList.remove("dragover");
+      document.body.classList.remove("window-drag");
       const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
       if (f) uploadDroppedFile(f);
+    });
+
+    window.addEventListener("dragover", (e) => {
+      if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") >= 0) {
+        e.preventDefault();
+        document.body.classList.add("window-drag");
+      }
+    });
+    window.addEventListener("dragleave", (e) => {
+      if (e.clientX <= 0 || e.clientY <= 0) document.body.classList.remove("window-drag");
+    });
+    window.addEventListener("drop", (e) => {
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        e.preventDefault();
+        document.body.classList.remove("window-drag");
+        uploadDroppedFile(e.dataTransfer.files[0]);
+      }
     });
 
     $("doctor-pill").addEventListener("click", () => openOpsModal(false));
@@ -1205,6 +1310,13 @@
         box.hidden = false;
       } catch (err) { toast("Could not load licenses"); }
     });
+    $("btn-exit-app").addEventListener("click", async () => {
+      try {
+        await fetch("/api/shutdown", { method: "POST", body: "{}" });
+      } catch (err) {}
+      toast("Workbench server stopped. You may close this window.", 5000);
+      setTimeout(() => { try { window.close(); } catch (err) {} }, 250);
+    });
 
     document.addEventListener("keydown", (event) => {
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "f") {
@@ -1244,7 +1356,7 @@
   async function exportProject() {
     $("btn-export").disabled = true;
     try {
-      const res = await fetch("/api/export_project");
+      const res = await fetch("/api/export_project", { method: "POST", body: "{}" });
       const data = await res.json();
       if (!data.ok) throw new Error(data.error || "export failed");
       toast("Exported to " + data.project_dir, 5000);

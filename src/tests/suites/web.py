@@ -585,7 +585,7 @@ def test_desktop_session_settings_tasks_and_diagnostics() -> None:
                 if flow_jar.is_file():
                     from jdec import decompile as DC
                     cfr_ready = EN.ENGINES["cfr"].available(CA.DEFAULT_ENGINES_DIR)
-                    base_kinds = ("ircheck", "verify", "natives", "analyze")
+                    base_kinds = ("ircheck", "verify", "natives", "analyze", "deflat", "devirt")
                     kinds_to_check = (*base_kinds, "decompile") if cfr_ready else base_kinds
                     for kind_name in kinds_to_check:
                         payload = {"kind": kind_name, "target": str(flow_jar)}
@@ -595,6 +595,10 @@ def test_desktop_session_settings_tasks_and_diagnostics() -> None:
                             payload["output"] = str(root / "flow_natives")
                         elif kind_name == "analyze":
                             payload["output"] = str(root / "flow_analysis")
+                        elif kind_name == "deflat":
+                            payload["output"] = str(root / "flow_deflat.jar")
+                        elif kind_name == "devirt":
+                            payload["output"] = str(root / "flow_devirt.jar")
                         kt_req = urllib.request.Request(
                             base + "/api/task/start",
                             data=json.dumps(payload).encode("utf-8"),
@@ -613,7 +617,98 @@ def test_desktop_session_settings_tasks_and_diagnostics() -> None:
                         check(f"{kind_name} task completes cleanly on flow.jar",
                               kt_snap.get("status") == "done" and kt_snap.get("exit_code") == 0,
                               str(kt_snap))
+                    check("deflat switched session to cleaned jar",
+                          (root / "flow_deflat.jar").is_file() and (root / "flow_devirt.jar").is_file())
+
+                    # recover task without allow_replay safely refuses code execution
+                    rec_req = urllib.request.Request(
+                        base + "/api/task/start",
+                        data=json.dumps({
+                            "kind": "recover",
+                            "target": str(flow_jar),
+                            "output": str(root / "flow_rec_out"),
+                            "allow_replay": False,
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(rec_req, timeout=15) as res:
+                        assert json.loads(res.read().decode("utf-8"))["ok"]
+                    rec_snap = {}
+                    for _ in range(60):
+                        with urllib.request.urlopen(base + "/api/task/status?offset=0", timeout=15) as res:
+                            rec_snap = json.loads(res.read().decode("utf-8"))
+                        if rec_snap.get("status") != "running":
+                            break
+                        time.sleep(0.1)
+                    check("recover task without allow_replay refuses execution",
+                          rec_snap.get("exit_code") in (1, 2, 3), str(rec_snap))
+
+                    # opspool task handles clean jar without traceback (exit 1 = 0 pools)
+                    ops_req = urllib.request.Request(
+                        base + "/api/task/start",
+                        data=json.dumps({
+                            "kind": "opspool",
+                            "target": str(flow_jar),
+                            "output": str(root / "flow_ops.tsv"),
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(ops_req, timeout=15) as res:
+                        assert json.loads(res.read().decode("utf-8"))["ok"]
+                    ops_snap = {}
+                    for _ in range(60):
+                        with urllib.request.urlopen(base + "/api/task/status?offset=0", timeout=15) as res:
+                            ops_snap = json.loads(res.read().decode("utf-8"))
+                        if ops_snap.get("status") != "running":
+                            break
+                        time.sleep(0.1)
+                    check("opspool task exits cleanly without pools",
+                          ops_snap.get("exit_code") in (0, 1) and (root / "flow_ops.tsv").is_file(),
+                          str(ops_snap))
                     _ = DC
+
+                # 5c. /api/open_folder enforces cross-site defense and opens folder cleanly
+                x_of = urllib.request.Request(
+                    base + "/api/open_folder", data=b"{}",
+                    headers={"Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                of_x_code = 0
+                try:
+                    urllib.request.urlopen(x_of, timeout=10)
+                except urllib.error.HTTPError as exc:
+                    of_x_code = exc.code
+                check("cross-site POST /api/open_folder rejected with 403", of_x_code == 403)
+                with patch.dict(os.environ, {"JDEC_NO_OS_OPEN": "1"}):
+                    of_req = urllib.request.Request(
+                        base + "/api/open_folder",
+                        data=json.dumps({"path": str(root)}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(of_req, timeout=10) as res:
+                        of_res = json.loads(res.read().decode("utf-8"))
+                check("POST /api/open_folder resolves existing folder cleanly",
+                      of_res.get("ok") is True and Path(of_res.get("folder", "")) == root.resolve(),
+                      str(of_res))
+
+                # 5d. Modular facade compatibility & /api/tree summary metadata
+                from jdec import cli_commands as CM_FAC, native_scan as NS_FAC
+                check("modularized facades re-export public symbols cleanly",
+                      callable(getattr(CM_FAC, "cmd_deflat", None))
+                      and callable(getattr(CM_FAC, "cmd_behave", None))
+                      and callable(getattr(CM_FAC, "collect_doctor_report", None))
+                      and callable(getattr(NS_FAC, "parse_pe_exports", None))
+                      and callable(getattr(NS_FAC, "iter_jnic_container_libs", None))
+                      and hasattr(WB, "HTML_TEMPLATE")
+                      and callable(getattr(WB, "_on_demand_source", None)))
+                with urllib.request.urlopen(base + "/api/tree", timeout=15) as res:
+                    cur_tree = json.loads(res.read().decode("utf-8"))
+                check("/api/tree exposes work_dir and summary dict",
+                      "work_dir" in cur_tree and isinstance(cur_tree.get("summary"), dict),
+                      str(cur_tree)[:160])
 
                 # 5b. Global search API: JAR string literals + workspace source + error checks + no GET /api/shutdown
                 with urllib.request.urlopen(base + "/api/search?q=class", timeout=15) as res:

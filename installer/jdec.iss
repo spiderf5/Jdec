@@ -1,8 +1,8 @@
 ; Inno Setup Script for jdec Commercial Desktop Installer
-; Build with: ISCC.exe /DMyAppVersion=0.3.0b1 installer\jdec.iss
+; Build with: ISCC.exe /DMyAppVersion=0.3.0b2 installer\jdec.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0b1"
+  #define MyAppVersion "0.3.0b2"
 #endif
 
 [Setup]

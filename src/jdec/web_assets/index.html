@@ -21,6 +21,7 @@
     <div class="appbar-spacer"></div>
     <div class="appbar-stats" id="appbar-stats"></div>
     <button class="env-pill" id="doctor-pill" title="Environment Doctor, Settings & Licenses">ENV: ...</button>
+    <button class="btn-ghost" id="btn-open-folder" title="Open active output or workspace folder">Open Folder</button>
     <button class="btn" id="btn-export">Export IDE Project</button>
     <button class="icon-btn" id="btn-help" title="Keyboard shortcuts (F1)">?</button>
   </header>
@@ -171,6 +172,7 @@
   <footer class="statusbar">
     <span class="status-item" id="status-target">jdec workbench</span>
     <span class="status-item" id="status-selection">no selection</span>
+    <button class="status-task-pill" id="status-task" type="button" hidden title="Click to open Task Runner log">idle</button>
     <span class="status-spacer"></span>
     <span class="status-item" id="status-connection">localhost</span>
   </footer>
@@ -252,11 +254,15 @@
         <div class="form-row">
           <label class="field-label" for="task-kind">ACTION</label>
           <select id="task-kind" class="ctrl-input">
-            <option value="auto" selected>Auto Pipeline (Probe + Deflat + Decompile + Analyze + Natives)</option>
+            <option value="auto" selected>Auto Deobf Pipeline (Probe + Deflat + Replay + Decompile + Analyze)</option>
+            <option value="deflat">Control-Flow Deflat (IR -&gt; Clean JAR + Verify)</option>
+            <option value="devirt">VM / CodePool Devirtualize (Clean JAR + Verify)</option>
+            <option value="opspool">OPS / PhantomShield Pool Decrypt (Static DES -&gt; TSV)</option>
+            <option value="recover">String &amp; Indy Replay (recovered.tsv)</option>
             <option value="decompile">Multi-Engine Decompile (CFR + Vineflower + Procyon)</option>
             <option value="analyze">Behavioral &amp; Obfuscator Analysis</option>
             <option value="natives">Native &amp; JNIC Triage (PE/ELF/Mach-O + .dat Unpack)</option>
-            <option value="probe">Fast Jar Probe (No Decompiling)</option>
+            <option value="probe">Fast Jar Probe (Fingerprint &amp; Obfuscator)</option>
             <option value="verify">JVM Verify Gate (-Xverify:all)</option>
             <option value="ircheck">IR Byte-Exact Roundtrip Check</option>
           </select>
@@ -283,15 +289,23 @@
           <label class="field-label" for="task-cp">EXTRA CLASSPATH (OPTIONAL)</label>
           <input id="task-cp" class="ctrl-input" placeholder="jar1;jar2 or directory of dependencies" spellcheck="false">
         </div>
-        <div class="check-grid">
-          <label><input type="checkbox" id="opt-deflat" checked> Control-flow deflat</label>
-          <label><input type="checkbox" id="opt-natives" checked> Native triage</label>
-          <label><input type="checkbox" id="opt-analyze" checked> Behavioral analysis</label>
-          <label><input type="checkbox" id="opt-export"> Export Gradle project</label>
-          <label><input type="checkbox" id="opt-replay"> Sandbox replay (executes jar)</label>
+        <div class="form-row">
+          <label class="field-label" for="task-output">OUTPUT PATH (OPTIONAL)</label>
+          <div class="row">
+            <input id="task-output" class="ctrl-input" style="flex:1;" placeholder="Auto-derived beside target" spellcheck="false">
+            <button class="btn-ghost" id="btn-pick-output" type="button">Browse</button>
+          </div>
+        </div>
+        <div class="check-grid" id="task-opts-grid">
+          <label data-opt="auto"><input type="checkbox" id="opt-deflat" checked> Control-flow deflat</label>
+          <label data-opt="auto"><input type="checkbox" id="opt-natives" checked> Native triage</label>
+          <label data-opt="auto"><input type="checkbox" id="opt-analyze" checked> Behavioral analysis</label>
+          <label data-opt="auto"><input type="checkbox" id="opt-export"> Export Gradle project</label>
+          <label data-opt="replay"><input type="checkbox" id="opt-replay"> Sandbox replay (executes jar)</label>
         </div>
         <div class="row" style="margin-top:10px;">
           <button class="btn" id="btn-run-task">Run Task</button>
+          <button class="btn-ghost" id="btn-hub-open-folder" type="button" hidden>Open Output</button>
           <span class="muted" id="task-status">idle</span>
         </div>
         <pre class="task-log" id="task-log">Ready. Select a target JAR or directory, then click Open Only or Run Task.</pre>
@@ -344,6 +358,7 @@
           <div class="row">
             <a class="btn-ghost" href="/api/diagnostics/export" id="btn-diag-export" download>Export Diagnostics (.zip)</a>
             <button class="btn-ghost" id="btn-show-licenses">View Licenses</button>
+            <button class="btn-ghost" id="btn-exit-app" type="button">Exit App</button>
           </div>
         </div>
         <pre id="licenses-box" class="task-log" hidden></pre>
