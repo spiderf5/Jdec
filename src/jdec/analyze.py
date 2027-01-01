@@ -328,8 +328,16 @@ def scan_jar(jar: Path, declared: list[str] | None = None,
     return res
 
 
-def collect_native(jar: Path, classes: list[ClassSignals]) -> NativeReport:
+def collect_native(
+    jar: Path,
+    classes: list[ClassSignals],
+    obf_classes: dict[str, list[str]] | None = None,
+) -> NativeReport:
+    from . import native_scan as NS
+
     rep = NativeReport()
+    seen_markers: set[str] = set()
+    _jnic_tags = {"jnic-native-stubs", "jnic-loader-container", "jnic-dynamic-helpers"}
     for c in classes:
         if not c.native_methods:
             continue
@@ -337,14 +345,29 @@ def collect_native(jar: Path, classes: list[ClassSignals]) -> NativeReport:
         for m in c.native_methods:
             rep.methods.append((c.name, m, ""))
         low = c.name.lower()
-        for marker in _VIRT_MARKERS:
-            if marker.lower() in low:
+        obf_tags = set((obf_classes or {}).get(c.name, ()))
+        if (
+            any(marker.lower() in low for marker in _VIRT_MARKERS)
+            or bool(obf_tags & _jnic_tags)
+            or any(m in ("$jnicLoader", "$jnicClinit") for m in c.native_methods)
+        ):
+            if c.name not in seen_markers:
+                seen_markers.add(c.name)
                 rep.markers.append(c.name)
-                break
+    for cls_name, tags in (obf_classes or {}).items():
+        if cls_name not in seen_markers and (set(tags) & _jnic_tags):
+            seen_markers.add(cls_name)
+            rep.markers.append(cls_name)
+    has_dat = False
     with zipfile.ZipFile(jar) as z:
         for info in z.infolist():
             if _NATIVE_LIB_RE.search(info.filename):
                 rep.libraries.append((info.filename, info.file_size))
+            elif info.filename.lower().endswith(".dat"):
+                has_dat = True
+    if has_dat:
+        for vname, blob in NS.iter_jnic_container_libs(jar):
+            rep.libraries.append((vname, len(blob)))
     return rep
 
 
@@ -392,7 +415,7 @@ def analyze(jar: Path, mapping=None, mapping_desc: str | None = None,
         notes.append(f"{scan.unreadable} class(es) could not be parsed and were "
                      f"skipped by every analysis")
 
-    native = collect_native(jar, scan.signals)
+    native = collect_native(jar, scan.signals, obf_classes=scan.obf_classes)
     if native.total:
         notes.append(f"{native.total} native method(s) in {len(native.per_class)} "
                      f"class(es) - {native.verdict()}")

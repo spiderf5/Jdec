@@ -179,6 +179,35 @@ class TaskManager:
         if kind == "probe":
             return CM.cmd_probe(SimpleNamespace(input=str(target))), str(target)
 
+        if kind == "natives":
+            out_dir = Path(params.get("output") or (target.parent / f"{target.stem}_natives"))
+            rc = CM.cmd_natives(SimpleNamespace(
+                input=str(target),
+                output=str(out_dir),
+                libs_jar=None,
+                libs_dir=None,
+                no_decl=False,
+                decompile=False,
+                ghidra=None,
+                fetch_ghidra=False,
+                mappings_tsv=None,
+                engines_dir=str(engines_dir),
+            ))
+            return rc, str(out_dir)
+
+        if kind == "analyze":
+            out_dir = Path(params.get("output") or (target.parent / f"{target.stem}_analysis"))
+            rc = CM.cmd_analyze(SimpleNamespace(
+                input=str(target),
+                output=str(out_dir),
+                mc_version=(params.get("mc_version") or None),
+                mappings=None,
+                mapping_set=(params.get("mapping_set") or "auto"),
+                no_invert=False,
+                limit=0,
+            ))
+            return rc, str(out_dir)
+
         if kind == "ircheck":
             return CM.cmd_ircheck(SimpleNamespace(
                 input=str(target), limit=10, json=None, allow_undecodable=False,

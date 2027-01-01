@@ -67,16 +67,15 @@ def is_obfuscated_name(name: str) -> bool:
     return False
 
 
-def scan_source_file(file_path: Path, package_prefix: str = "") -> list[MemberContext]:
-    """Extract obfuscated members and their context from a single Java source."""
-    try:
-        text = file_path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return []
-
+def scan_source_text(text: str, cls_name: str = "") -> list[MemberContext]:
+    """Extract obfuscated members and their context from decompiled Java source text."""
     pkg_m = re.search(r'^\s*package\s+([A-Za-z0-9_.]+)\s*;', text, re.M)
-    pkg = pkg_m.group(1) if pkg_m else package_prefix
-    cls_name = (pkg + "/" if pkg else "") + file_path.stem
+    pkg = pkg_m.group(1) if pkg_m else ""
+    if not cls_name:
+        cls_m = re.search(r'\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)', text)
+        cls_name = (pkg + "/" if pkg else "") + (cls_m.group(1) if cls_m else "Unknown")
+    elif "." not in cls_name and "/" not in cls_name and pkg:
+        cls_name = pkg + "/" + cls_name
 
     candidates: list[MemberContext] = []
 
@@ -132,6 +131,19 @@ def scan_source_file(file_path: Path, package_prefix: str = "") -> list[MemberCo
         candidates.append(ctx)
 
     return candidates
+
+
+def scan_source_file(file_path: Path, package_prefix: str = "") -> list[MemberContext]:
+    """Extract obfuscated members and their context from a single Java source."""
+    try:
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return []
+
+    pkg_m = re.search(r'^\s*package\s+([A-Za-z0-9_.]+)\s*;', text, re.M)
+    pkg = pkg_m.group(1) if pkg_m else package_prefix
+    cls_name = (pkg + "/" if pkg else "") + file_path.stem
+    return scan_source_text(text, cls_name=cls_name)
 
 
 def scan_source_tree(src_dir: Path) -> list[MemberContext]:

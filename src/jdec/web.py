@@ -29,6 +29,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import webbrowser
 
+from . import classfile as CF
 from . import engines as EN
 from . import rename as RN
 from . import callgraph as CG
@@ -39,6 +40,7 @@ from ._version import __version__
 
 _CG_CACHE: dict[str, tuple[CG.CallGraph, CG.ReachabilityReport]] = {}
 _CG_FAIL: set[str] = set()
+_AUDIT_CACHE: dict[tuple[str, str, int, int], str] = {}
 
 # Notes payloads are a few KB; anything near a megabyte is either a bug or an
 # attempt to make the workbench allocate on demand.
@@ -146,6 +148,68 @@ def _analysis_input(work_dir: Path) -> Path | None:
         if found is not None:
             return found
     return None
+
+
+def _sibling_work_file(work_dir: Path, suffix_dirs: tuple[str, ...], *filenames: str) -> Path | None:
+    """Find an audit artifact inside `work_dir` or in stem/name-derived sibling dirs."""
+    search_dirs: list[Path] = []
+    if work_dir.is_dir():
+        search_dirs.append(work_dir)
+    for suf in suffix_dirs:
+        search_dirs.append(work_dir.parent / (work_dir.stem + suf))
+        if work_dir.name != work_dir.stem:
+            search_dirs.append(work_dir.parent / (work_dir.name + suf))
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for fname in filenames:
+            cand = d / fname
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _cached_jar_audit(work_dir: Path, kind: str) -> str | None:
+    """Compute and cache markdown/TSV triage for a directly opened archive."""
+    if not (work_dir.is_file() and work_dir.suffix.lower() in (".jar", ".exe")):
+        return None
+    try:
+        resolved = work_dir.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    key = (kind, str(resolved), st.st_mtime_ns, st.st_size)
+    if key in _AUDIT_CACHE:
+        return _AUDIT_CACHE[key]
+
+    try:
+        text: str | None = None
+        if kind == "report":
+            from . import analyze as AZ
+            a = AZ.analyze(work_dir)
+            text = AZ.render_markdown(a)
+        elif kind == "natives":
+            from . import native_scan as NS
+            with work_dir.open("rb") as fh:
+                is_zip = fh.read(2) == b"PK"
+            with tempfile.TemporaryDirectory(prefix="jdec_web_nat_") as td:
+                td_p = Path(td)
+                tri = NS.triage(work_dir, td_p) if is_zip else NS.triage_raw(work_dir, td_p)
+                out_md = td_p / "native-triage.md"
+                NS.write_report(tri, work_dir.name, out_md)
+                text = out_md.read_text(encoding="utf-8", errors="replace")
+        elif kind == "threats":
+            from . import strings as ST
+            dump = ST.dump_strings(work_dir)
+            with tempfile.TemporaryDirectory(prefix="jdec_web_str_") as td:
+                out_tsv = Path(td) / "strings.tsv"
+                ST.write_tsv(dump, out_tsv)
+                text = out_tsv.read_text(encoding="utf-8", errors="replace")
+        if text is not None:
+            _AUDIT_CACHE[key] = text
+        return text
+    except Exception:
+        return None
 
 
 def _javap_bin() -> str | None:
@@ -897,25 +961,27 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             src_dir = (self.work_dir / "src").resolve()
             src_file = (src_dir / rel_name).resolve()
             code = ""
-            if src_file.is_relative_to(src_dir) and src_file.is_file():
-                try:
-                    code = src_file.read_text(encoding="utf-8", errors="replace")
-                except Exception:
-                    code = ""
-
             candidates = []
             if src_file.is_relative_to(src_dir) and src_file.is_file():
                 try:
+                    code = src_file.read_text(encoding="utf-8", errors="replace")
                     candidates = RN.scan_source_file(src_file)
                 except Exception:
+                    code = ""
                     candidates = []
+            elif self.work_dir.is_file() or not src_dir.is_dir():
+                fetched = _get_source_for_engine(self.work_dir, cls, "final")
+                if fetched and not fetched.startswith(("// Source not found", "// Error reading")):
+                    code = fetched
+                    try:
+                        candidates = RN.scan_source_text(code, cls)
+                    except Exception:
+                        candidates = []
 
             # Strings
             strings_list = []
-            s_json = self.work_dir / "strings.json"
-            if not s_json.is_file():
-                s_json = self.work_dir.parent / (self.work_dir.name + "_strings") / "strings.json"
-            if s_json.is_file():
+            s_json = _sibling_work_file(self.work_dir, ("_strings", "_auto", "_out"), "strings.json")
+            if s_json is not None:
                 try:
                     s_data = json.loads(s_json.read_text(encoding="utf-8"))
                     strings_list = s_data.get("strings", {}).get(cls.replace(".", "/"), [])
@@ -986,7 +1052,12 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/bytecode":
             cls = query.get("class", [""])[0]
-            if not cls or not re.fullmatch(r"[A-Za-z_$][\w$/]*", cls):
+            if (
+                not cls
+                or cls.startswith("-")
+                or any(ch.isspace() for ch in cls)
+                or not CF.is_safe_internal_name(cls)
+            ):
                 self.send_json({"ok": False, "error": "invalid class name"})
                 return
             jar = _analysis_input(self.work_dir)
@@ -1039,10 +1110,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 except Exception:
                     pass
 
-            s_json = self.work_dir / "strings.json"
-            if not s_json.is_file():
-                s_json = self.work_dir.parent / (self.work_dir.name + "_strings") / "strings.json"
-            if s_json.is_file():
+            s_json = _sibling_work_file(self.work_dir, ("_strings", "_auto", "_out"), "strings.json")
+            if s_json is not None:
                 try:
                     s_data = json.loads(s_json.read_text(encoding="utf-8"))
                     info["strings"] = s_data.get("strings", {}).get(cls.replace(".", "/"), [])
@@ -1109,28 +1178,35 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/report":
-            rep_path = self.work_dir / "pipeline_summary.md"
-            if not rep_path.is_file():
-                rep_path = self.work_dir / "report.md"
-            if not rep_path.is_file():
-                rep_path = self.work_dir / "analysis.md"
-            content = rep_path.read_text(encoding="utf-8", errors="replace") if rep_path.is_file() else "# No report generated yet"
+            rep_path = _sibling_work_file(
+                self.work_dir,
+                ("_auto", "_out", "_analysis"),
+                "pipeline_summary.md",
+                "report.md",
+                "analysis.md",
+            )
+            if rep_path is not None:
+                content = rep_path.read_text(encoding="utf-8", errors="replace")
+            else:
+                content = _cached_jar_audit(self.work_dir, "report") or "# No report generated yet"
             self.send_text(content)
             return
 
         if path == "/api/natives":
-            nat_rep = self.work_dir / "native-triage.md"
-            if not nat_rep.is_file():
-                nat_rep = self.work_dir.parent / (self.work_dir.name + "_natives") / "native-triage.md"
-            content = nat_rep.read_text(encoding="utf-8", errors="replace") if nat_rep.is_file() else "# No native triage report found"
+            nat_rep = _sibling_work_file(self.work_dir, ("_natives", "_auto", "_out"), "native-triage.md")
+            if nat_rep is not None:
+                content = nat_rep.read_text(encoding="utf-8", errors="replace")
+            else:
+                content = _cached_jar_audit(self.work_dir, "natives") or "# No native triage report found"
             self.send_text(content)
             return
 
         if path == "/api/threats":
-            tsv = self.work_dir / "strings.tsv"
-            if not tsv.is_file():
-                tsv = self.work_dir.parent / (self.work_dir.name + "_strings") / "strings.tsv"
-            content = tsv.read_text(encoding="utf-8", errors="replace") if tsv.is_file() else "# No strings.tsv found"
+            tsv = _sibling_work_file(self.work_dir, ("_strings", "_auto", "_out"), "strings.tsv")
+            if tsv is not None:
+                content = tsv.read_text(encoding="utf-8", errors="replace")
+            else:
+                content = _cached_jar_audit(self.work_dir, "threats") or "# No strings.tsv found"
             self.send_text(content)
             return
 

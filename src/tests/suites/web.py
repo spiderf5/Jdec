@@ -280,6 +280,11 @@ def test_web_bytecode_endpoint() -> None:
         with urllib.request.urlopen(base + "/api/bytecode?class=../escape", timeout=20) as res:
             bad = json.loads(res.read().decode("utf-8"))
         check("bytecode endpoint rejects a bad class name", bad.get("ok") is False)
+        with urllib.request.urlopen(base + "/api/bytecode?class=-version", timeout=20) as res:
+            flag_bad = json.loads(res.read().decode("utf-8"))
+        check("bytecode endpoint rejects leading dash option flag", flag_bad.get("ok") is False)
+        check("bytecode class safety allows digit-leading obfuscated class names",
+              __import__("jdec.classfile", fromlist=["is_safe_internal_name"]).is_safe_internal_name("0/a"))
     finally:
         server.shutdown()
 
@@ -430,6 +435,12 @@ def test_web_jar_mode_and_ui_fixes() -> None:
                     src_text = res.read().decode("utf-8")
             check("/api/source decompiles on demand when serving a .jar directly",
                   "public class Showcase" in src_text, src_text[:120])
+            with urllib.request.urlopen(
+                base + "/api/llm_prompt?class=" + urllib.parse.quote(target_cls), timeout=20
+            ) as res:
+                llm_data = json.loads(res.read().decode("utf-8"))
+            check("/api/llm_prompt includes on-demand decompiled source in raw .jar mode",
+                  "public class Showcase" in llm_data.get("prompt", ""), str(llm_data)[:160])
 
             req = urllib.request.Request(base + "/api/export_project", data=b"{}", method="POST")
             with patch.object(EN.Engine, "available", return_value=False), \
@@ -438,6 +449,16 @@ def test_web_jar_mode_and_ui_fixes() -> None:
             check("/api/export_project exports beside .jar without failing",
                   exp_res.get("ok") is True and Path(exp_res.get("project_dir", "")).is_dir(),
                   str(exp_res))
+
+            # Raw .jar mode computes Audit endpoints cleanly on demand
+            with urllib.request.urlopen(base + "/api/natives", timeout=20) as res:
+                nat_text = res.read().decode("utf-8")
+            check("/api/natives serves generated native triage in raw .jar mode",
+                  nat_text.startswith("# native-library triage"), nat_text[:120])
+            with urllib.request.urlopen(base + "/api/report", timeout=20) as res:
+                rep_text = res.read().decode("utf-8")
+            check("/api/report serves analysis report in raw .jar mode",
+                  len(rep_text) > 20 and not rep_text.startswith("# No report"), rep_text[:120])
         finally:
             server.shutdown()
             server.server_close()
@@ -564,11 +585,16 @@ def test_desktop_session_settings_tasks_and_diagnostics() -> None:
                 if flow_jar.is_file():
                     from jdec import decompile as DC
                     cfr_ready = EN.ENGINES["cfr"].available(CA.DEFAULT_ENGINES_DIR)
-                    kinds_to_check = ("ircheck", "verify", "decompile") if cfr_ready else ("ircheck", "verify")
+                    base_kinds = ("ircheck", "verify", "natives", "analyze")
+                    kinds_to_check = (*base_kinds, "decompile") if cfr_ready else base_kinds
                     for kind_name in kinds_to_check:
                         payload = {"kind": kind_name, "target": str(flow_jar)}
                         if kind_name == "decompile":
                             payload["output"] = str(root / "web_dec_out")
+                        elif kind_name == "natives":
+                            payload["output"] = str(root / "flow_natives")
+                        elif kind_name == "analyze":
+                            payload["output"] = str(root / "flow_analysis")
                         kt_req = urllib.request.Request(
                             base + "/api/task/start",
                             data=json.dumps(payload).encode("utf-8"),

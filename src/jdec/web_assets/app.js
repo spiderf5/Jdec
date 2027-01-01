@@ -248,6 +248,11 @@
         state.auditLoaded = false;
         await loadTree();
         toast("Completed " + snap.kind + "! Workbench updated.", 4500);
+      } else if ((snap.status === "done" || snap.status === "partial")
+          && (snap.kind === "natives" || snap.kind === "analyze" || snap.kind === "probe")) {
+        state.auditLoaded = false;
+        if (state.view === "audit") { loadAudit(); }
+        toast("Completed " + snap.kind + "! Audit reports updated.", 4500);
       }
     } catch (err) {
       $("btn-run-task").disabled = false;

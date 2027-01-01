@@ -640,18 +640,24 @@ def run_pipeline(
         try:
             nat_dir = out_dir / "natives"
             tri = NS.triage(current_jar, nat_dir, collect_decl=True)
+            jnic_cnt = len(tri.jnic_loader_bindings())
             if tri.libs or tri.native_decl:
-                NS.write_report(tri, current_jar.name, out_dir / "native-triage.md")
-                NS.write_ghidra_annotation_script(tri, nat_dir / "ghidra_annotate.py")
+                NS.write_report(
+                    tri,
+                    current_jar.name,
+                    out_dir / "native-triage.md",
+                    ghidra_script=nat_dir / "ghidra_annotate.py",
+                )
                 nat_libs_count = len(tri.libs)
                 nat_methods_count = len(tri.native_decl)
                 rev_jni_count = sum(len(l.reverse_jni) for l in tri.libs)
                 dyn_jni_count = sum(len(l.dynamic_methods) for l in tri.libs)
+                jnic_note = f", {jnic_cnt} JNIC trampoline(s)" if jnic_cnt else ""
                 print(f"      native: {nat_libs_count} library(ies), {nat_methods_count} native method(s), "
-                      f"{rev_jni_count} reverse JNI call(s)")
+                      f"{rev_jni_count} reverse JNI call(s){jnic_note}")
                 record("natives", STAGE_OK,
                        f"{nat_libs_count} lib(s), {nat_methods_count} native method(s), "
-                       f"{rev_jni_count} reverse JNI call(s)")
+                       f"{rev_jni_count} reverse JNI call(s){jnic_note}")
             else:
                 print("      native: no native binaries found")
                 record("natives", STAGE_OK, "no native binaries found")

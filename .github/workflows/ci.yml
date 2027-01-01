@@ -273,3 +273,5 @@ jobs:
       # its independent goldens and unit-level controls still work.
       - name: Stage 04 acceptance selfcheck
         run: python src/jdec/stage04.py --selfcheck
+      - name: Public ProGuard corpus benchmark & gate
+        run: python scripts/public_corpus.py

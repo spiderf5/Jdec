@@ -764,6 +764,7 @@ def write_ghidra_annotation_script(tri: Triage, out_file: Path) -> Path:
         'if __name__ == "__main__":',
         "    run()",
     ]
+    out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text("\n".join(code) + "\n", encoding="utf-8")
     return out_file
 
@@ -1025,13 +1026,8 @@ def _dedup_rel_path(rel: str, used: set[str]) -> str:
     return candidate
 
 
-def _extract_jnic_lzma2_libs(
-    zf: zipfile.ZipFile,
-    names: list[str],
-    out_dir: Path,
-    used: set[str],
-):
-    """Statically unpack JNIC-style LZMA2 ``.dat`` containers referencing native slices."""
+def _iter_jnic_lzma2_blobs(zf: zipfile.ZipFile, names: list[str]):
+    """Yield ``(virtual_name, blob)`` slices carved statically from JNIC ``.dat`` containers."""
     dat_map = {n.lstrip("/"): n for n in names if n.lower().endswith(".dat")}
     if not dat_map:
         return
@@ -1085,13 +1081,34 @@ def _extract_jnic_lzma2_libs(
             base_stem = dat_entry.rsplit(".", 1)[0]
             for idx, (start, end, fmt) in enumerate(valid_slices):
                 ext = _NATIVE_FMT_EXTS[fmt]
-                blob = unpacked[start:end]
-                virtual_name = f"{base_stem}_slice{idx}_{start}_{end}{ext}"
-                rel = _dedup_rel_path(_safe_member_name(virtual_name), used)
-                dest = out_dir / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(blob)
-                yield (virtual_name, blob, rel)
+                yield (f"{base_stem}_slice{idx}_{start}_{end}{ext}", unpacked[start:end])
+
+
+def iter_jnic_container_libs(jar: Path) -> list[tuple[str, bytes]]:
+    """Return in-memory ``(virtual_name, raw_bytes)`` slices packed in JNIC LZMA2 containers."""
+    try:
+        with zipfile.ZipFile(jar) as zf:
+            names = zf.namelist()
+            if not any(n.lower().endswith(".dat") for n in names):
+                return []
+            return list(_iter_jnic_lzma2_blobs(zf, names))
+    except (OSError, zipfile.BadZipFile):
+        return []
+
+
+def _extract_jnic_lzma2_libs(
+    zf: zipfile.ZipFile,
+    names: list[str],
+    out_dir: Path,
+    used: set[str],
+):
+    """Statically unpack JNIC-style LZMA2 ``.dat`` containers referencing native slices."""
+    for virtual_name, blob in _iter_jnic_lzma2_blobs(zf, names):
+        rel = _dedup_rel_path(_safe_member_name(virtual_name), used)
+        dest = out_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(blob)
+        yield (virtual_name, blob, rel)
 
 
 def _iter_extracted_libs(jar: Path, out_dir: Path):
@@ -1437,7 +1454,13 @@ def decompile_libs(tri: Triage, out_dir: Path, ghidra_home: Path,
     return results
 
 
-def write_report(tri: Triage, jar_name: str, out: Path, decompiled_info: dict | None = None) -> None:
+def write_report(
+    tri: Triage,
+    jar_name: str,
+    out: Path,
+    decompiled_info: dict | None = None,
+    ghidra_script: Path | None = None,
+) -> None:
     static = tri.matched_static()
     dyn_matched = tri.matched_dynamic()
     dynamic_only = [
@@ -1475,10 +1498,14 @@ def write_report(tri: Triage, jar_name: str, out: Path, decompiled_info: dict | 
             ]
         lines += [""]
 
-    ghidra_script = out.parent / "ghidra_annotate.py"
+    ghidra_out = ghidra_script or (out.parent / "ghidra_annotate.py")
     if tri.native_decl:
-        write_ghidra_annotation_script(tri, ghidra_script)
-        lines += [f"- **Ghidra GUI Script**: generated `{ghidra_script.name}` (run in Ghidra Script Manager to label functions)", ""]
+        write_ghidra_annotation_script(tri, ghidra_out)
+        try:
+            shown_script = ghidra_out.relative_to(out.parent).as_posix()
+        except ValueError:
+            shown_script = ghidra_out.name
+        lines += [f"- **Ghidra GUI Script**: generated `{shown_script}` (run in Ghidra Script Manager to label functions)", ""]
 
     for lib in tri.libs:
         shown = lib.rel or lib.name

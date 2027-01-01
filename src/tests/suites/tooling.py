@@ -1987,3 +1987,27 @@ def test_jnic_static_unpacking_and_trampoline_triage() -> None:
               and "jnic-loader-container" in prof.structural
               and "jnic-native-stubs" in prof.structural,
               f"obf={prof.obfuscator} struct={prof.structural} sigs={prof.signatures}")
+
+        # 5. analyze.collect_native sees JNIC packed containers and loader markers
+        from jdec import analyze as AZ
+        an = AZ.analyze(jar)
+        check("analyze discovers packed JNIC libs, markers, and native/virtualised verdict",
+              an.native is not None
+              and an.native.total == 3
+              and len(an.native.libraries) == 2
+              and "obf/custom/Loader" in an.native.markers
+              and "pkg/Demo" in an.native.markers
+              and "native/virtualised" in an.native.verdict(),
+              f"native={an.native}")
+
+        # 6. Custom ghidra_script path avoids duplicate script writes
+        clean_sub = tmp / "clean_tri"
+        clean_sub.mkdir()
+        custom_ghidra = clean_sub / "natives" / "ghidra_annotate.py"
+        custom_md = clean_sub / "nested_triage.md"
+        NS.write_report(tri, jar.name, custom_md, ghidra_script=custom_ghidra)
+        check("write_report writes custom ghidra_script target without duplicating",
+              custom_ghidra.is_file()
+              and not (clean_sub / "ghidra_annotate.py").is_file()
+              and "natives/ghidra_annotate.py" in custom_md.read_text(encoding="utf-8"),
+              custom_md.read_text(encoding="utf-8")[:300])

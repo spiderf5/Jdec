@@ -1051,6 +1051,9 @@ def cmd_natives(args: argparse.Namespace) -> int:
           f"in {len({c for c, _ in tri.native_decl})} classes (java side)")
     print(f"static    : {len(tri.matched_static())} JNI exports matched 1:1; "
           f"the rest need RegisterNatives analysis (see report)")
+    jnic_loaders = tri.jnic_loader_bindings()
+    if jnic_loaders:
+        print(f"jnic      : {len(jnic_loaders)} $jnicLoader trampoline class(es) mapped")
     print(f"report    : {report}")
     return 0
 

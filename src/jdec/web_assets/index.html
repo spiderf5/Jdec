@@ -254,6 +254,8 @@
           <select id="task-kind" class="ctrl-input">
             <option value="auto" selected>Auto Pipeline (Probe + Deflat + Decompile + Analyze + Natives)</option>
             <option value="decompile">Multi-Engine Decompile (CFR + Vineflower + Procyon)</option>
+            <option value="analyze">Behavioral &amp; Obfuscator Analysis</option>
+            <option value="natives">Native &amp; JNIC Triage (PE/ELF/Mach-O + .dat Unpack)</option>
             <option value="probe">Fast Jar Probe (No Decompiling)</option>
             <option value="verify">JVM Verify Gate (-Xverify:all)</option>
             <option value="ircheck">IR Byte-Exact Roundtrip Check</option>
