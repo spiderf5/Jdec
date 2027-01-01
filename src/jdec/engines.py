@@ -480,11 +480,14 @@ def run_engine(
     if verbose:
         print("      $ " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, timeout=timeout,
-            cwd=str(engines_dir), text=True, errors="replace",
+        from . import proc_registry as PR
+        proc = PR.run_managed(
+            cmd, timeout=timeout, cwd=str(engines_dir), text=True, errors="replace",
         )
         out, err, rc = proc.stdout, proc.stderr, proc.returncode
+    except InterruptedError:
+        return RunResult(engine.key, variant, False, _collect(out_dir),
+                         error="cancelled", seconds=time.time() - t0)
     except subprocess.TimeoutExpired:
         return RunResult(engine.key, variant, False, _collect(out_dir),
                          error=f"timeout after {timeout}s", seconds=time.time() - t0)

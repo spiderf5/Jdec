@@ -23,6 +23,7 @@ import harness as H  # noqa: E402
 from suites import (  # noqa: E402
     acceptance,
     core,
+    deep_hardening,
     desktop_and_engines,
     integration,
     recovery,
@@ -191,6 +192,9 @@ def main() -> int:
     H._run(desktop_and_engines.test_bsm_switch_custom_and_condy)
     H._run(desktop_and_engines.test_interp_optional_objects_deque_and_range_closed)
     H._run(desktop_and_engines.test_offline_frida_to_ghidra_and_recover_chain)
+    H._run(deep_hardening.test_ir_long_fold_algebraic_and_switch_fold)
+    H._run(deep_hardening.test_hard_subprocess_tree_cancellation)
+    H._run(deep_hardening.test_hmcl_discovered_ir_and_interp_fixes)
     H._run(integration.test_export_rejects_escaping_resources)
     H._run(integration.test_native_extract_keeps_same_basename)
     H._run(integration.test_stub_bundle_failure_is_visible)

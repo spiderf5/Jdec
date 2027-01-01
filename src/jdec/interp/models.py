@@ -68,6 +68,10 @@ class Models:
             if cls == "java/util/Properties":
                 receiver.fields = {"entries": {}}
                 return True, None
+            if cls == "java/util/concurrent/Semaphore":
+                permits = as_int(args[0]) if args else 1
+                receiver.fields = {"permits": permits}
+                return True, None
             if cls == "java/lang/Thread":
                 receiver.fields = {"target": args[0] if args else None}
                 return True, None
@@ -143,8 +147,10 @@ class Models:
                     "shortValue", "byteValue", "charValue", "booleanValue") \
                 and isinstance(receiver, Obj) and "value" in receiver.fields:
             return True, receiver.fields["value"]
-        if cls == "java/lang/String" and isinstance(receiver, str):
+        if cls in ("java/lang/String", "java/lang/CharSequence") and isinstance(receiver, str):
             return True, self._string(name, receiver, args, engine, desc)
+        if cls == "java/lang/CharSequence" and isinstance(receiver, Obj) and "buf" in receiver.fields:
+            return True, self._string_builder(name, receiver, args, desc)
         if cls == "java/lang/String" and receiver is None:
             if name == "valueOf":
                 if desc == "(C)Ljava/lang/String;":
@@ -174,6 +180,8 @@ class Models:
             return True, self._runtime(cls, name, receiver)
         if cls.startswith("java/util/concurrent/locks/"):
             return True, self._locks(cls, name, receiver)
+        if cls == "java/util/concurrent/Semaphore" and isinstance(receiver, Obj):
+            return True, self._collections(engine, cls, name, receiver, args, desc)
         if cls in ("java/time/Duration", "java/time/ZoneId",
                    "java/time/ZoneOffset", "java/time/zone/ZoneRules",
                    "java/time/Instant"):
@@ -210,6 +218,25 @@ class Models:
                 cls, name, desc, args, engine)
             if handled_static:
                 return True, val_static
+        if cls == "java/util/stream/Stream" and receiver is None:
+            if name == "empty":
+                return True, Obj("java/util/stream/Stream", {"items": []})
+            if name == "of":
+                if desc.startswith("(["):
+                    arr = args[0] if args else None
+                    return True, Obj("java/util/stream/Stream",
+                                     {"items": list(arr.items) if isinstance(arr, Arr) else []})
+                return True, Obj("java/util/stream/Stream", {"items": list(args)})
+            if name == "ofNullable":
+                item = args[0] if args else None
+                return True, Obj("java/util/stream/Stream",
+                                 {"items": [] if item is None else [item]})
+            if name == "concat" and len(args) >= 2:
+                a, b = args[0], args[1]
+                if isinstance(a, Obj) and isinstance(b, Obj):
+                    return True, Obj("java/util/stream/Stream",
+                                     {"items": list(a.fields.get("items", []))
+                                      + list(b.fields.get("items", []))})
         if cls in ("java/util/stream/IntStream", "java/util/stream/LongStream",
                    "java/util/stream/DoubleStream") and receiver is None:
             if name == "of":
@@ -578,6 +605,11 @@ class Models:
         if name == "parseBoolean":
             text = "" if not args or args[0] is None else jstr(args[0])
             return 1 if text.lower() == "true" else 0
+        if cls == "java/lang/Boolean" and name == "getBoolean":
+            key = "" if not args or args[0] is None else jstr(args[0])
+            overrides = getattr(heap, "_sys_props", None) or {}
+            val = overrides.get(key, _SYS_PROPS.get(key, ""))
+            return 1 if isinstance(val, str) and val.lower() == "true" else 0
         if name == "parseByte" or name == "parseShort":
             try:
                 return int(jstr(args[0]))
@@ -654,6 +686,9 @@ class Models:
         raise Unsupported(f"{cls}.{name} is not modelled")
 
     def _math(self, name: str, args):
+        from .values import Opaque as _Opaque
+        if any(isinstance(x, _Opaque) for x in args):
+            raise Unsupported(f"Math.{name} operand depends on an unmodelled call")
         a = args[0] if args else None
         b = args[1] if len(args) > 1 else None
         if name == "abs":
@@ -707,9 +742,22 @@ class Models:
             return heap.opaque("identityHashCode")
         if name == "getProperty":
             key = jstr(args[0])
+            overrides = getattr(heap, "_sys_props", None) or {}
+            if key in overrides:
+                return heap.intern(overrides[key])
             if key in _SYS_PROPS:
                 return heap.intern(_SYS_PROPS[key])
             return args[1] if len(args) >= 2 else None
+        if name == "setProperty" and len(args) >= 2:
+            key = jstr(args[0])
+            val = jstr(args[1])
+            overrides = getattr(heap, "_sys_props", None)
+            if overrides is None:
+                overrides = {}
+                heap._sys_props = overrides
+            prev = overrides.get(key, _SYS_PROPS.get(key))
+            overrides[key] = val
+            return heap.intern(prev) if isinstance(prev, str) else None
         if name == "getenv":
             if not args:
                 return Obj("java/util/HashMap", {"entries": {}})
@@ -982,6 +1030,15 @@ class Models:
             if name == "toAbsolutePath":
                 absolute = base if base.startswith("/") else "/case/" + base
                 return Obj("java/nio/file/Path", {"path": absolute})
+            if name == "toRealPath":
+                absolute = base if base.startswith("/") else "/case/" + base
+                parts = []
+                for seg in absolute.split("/"):
+                    if seg == ".." and parts and parts[-1] not in ("", ".."):
+                        parts.pop()
+                    elif seg not in (".", ""):
+                        parts.append(seg)
+                return Obj("java/nio/file/Path", {"path": "/" + "/".join(parts)})
             if name == "normalize":
                 parts = []
                 for seg in base.split("/"):
@@ -1036,6 +1093,8 @@ class Models:
         """
         if receiver is None:
             raise Unsupported("stream factory dispatch is handled in invoke")
+        if not isinstance(receiver, Obj):
+            raise Unsupported("stream receiver depends on an unmodelled call")
         items = receiver.fields.setdefault("items", [])
 
         def call_fn(fn, xs):
@@ -1407,11 +1466,50 @@ class Models:
 
     def _collections(self, engine, cls: str, name: str, receiver: Obj, args,
                      desc: str = ""):
+        if cls == "java/util/concurrent/Semaphore" and isinstance(receiver, Obj):
+            permits = receiver.fields.setdefault("permits", 1)
+            if name in ("acquire", "acquireUninterruptibly"):
+                need = as_int(args[0]) if args else 1
+                if permits < need:
+                    raise Unsupported("Semaphore acquire would block")
+                receiver.fields["permits"] = permits - need
+                return None
+            if name == "tryAcquire":
+                need = as_int(args[0]) if args and isinstance(args[0], int) else 1
+                if permits >= need:
+                    receiver.fields["permits"] = permits - need
+                    return 1
+                return 0
+            if name == "release":
+                add = as_int(args[0]) if args else 1
+                receiver.fields["permits"] = permits + add
+                return None
+            if name == "availablePermits":
+                return permits
         if cls in self._LIST_TYPES or cls.endswith("ArrayList") \
                 or cls.endswith("LinkedHashSet"):
             items = receiver.fields.setdefault("items", [])
             if name == "add":
+                if len(args) >= 2 and desc.startswith("(I"):
+                    idx = as_int(args[0])
+                    if not 0 <= idx <= len(items):
+                        raise JavaThrow("java/lang/IndexOutOfBoundsException",
+                                        f"Index {idx}, length {len(items)}")
+                    items.insert(idx, args[1])
+                    return None
                 items.append(args[0]); return 1
+            if name in ("trimToSize", "ensureCapacity"):
+                return None
+            if name == "indexOf" and args:
+                for i, elem in enumerate(items):
+                    if _value_equal(elem, args[0]):
+                        return i
+                return -1
+            if name == "lastIndexOf" and args:
+                for i in range(len(items) - 1, -1, -1):
+                    if _value_equal(items[i], args[0]):
+                        return i
+                return -1
             if name == "addAll" and args:
                 col = args[1] if len(args) >= 2 else args[0]
                 if col is None:
@@ -1464,6 +1562,13 @@ class Models:
             if name == "iterator":
                 return Obj("java/util/Iterator",
                            {"items": list(items), "pos": 0})
+            if name == "listIterator":
+                start_idx = as_int(args[0]) if args else 0
+                if not 0 <= start_idx <= len(items):
+                    raise JavaThrow("java/lang/IndexOutOfBoundsException",
+                                    f"Index {start_idx}, length {len(items)}")
+                return Obj("java/util/ListIterator",
+                           {"items": list(items), "pos": start_idx})
             if name == "stream":
                 return Obj("java/util/stream/Stream", {"items": list(items)})
             if name == "toArray":
@@ -1567,7 +1672,14 @@ class Models:
             if name == "iterator":
                 return Obj("java/util/Iterator",
                            {"items": list(items), "pos": 0})
-        if cls == "java/util/Iterator" and isinstance(receiver, Obj):
+            if name == "listIterator":
+                start_idx = as_int(args[0]) if args else 0
+                if not 0 <= start_idx <= len(items):
+                    raise JavaThrow("java/lang/IndexOutOfBoundsException",
+                                    f"Index {start_idx}, length {len(items)}")
+                return Obj("java/util/ListIterator",
+                           {"items": list(items), "pos": start_idx})
+        if cls in ("java/util/Iterator", "java/util/ListIterator") and isinstance(receiver, Obj):
             items = receiver.fields.setdefault("items", [])
             pos = receiver.fields.setdefault("pos", 0)
             if name == "hasNext":
@@ -1578,6 +1690,18 @@ class Models:
                                     "iterator exhausted")
                 receiver.fields["pos"] = pos + 1
                 return items[pos]
+            if name == "hasPrevious":
+                return 1 if pos > 0 else 0
+            if name == "previous":
+                if pos <= 0:
+                    raise JavaThrow("java/util/NoSuchElementException",
+                                    "iterator at start")
+                receiver.fields["pos"] = pos - 1
+                return items[pos - 1]
+            if name == "nextIndex":
+                return pos
+            if name == "previousIndex":
+                return pos - 1
         if cls.endswith("$Node") or cls.endswith("Entry"):
             if name == "getKey":
                 return receiver.fields.get("key")
@@ -1657,6 +1781,13 @@ class Models:
             if name == "iterator":
                 return Obj("java/util/Iterator",
                            {"items": list(items), "pos": 0})
+            if name == "listIterator":
+                start_idx = as_int(args[0]) if args else 0
+                if not 0 <= start_idx <= len(items):
+                    raise JavaThrow("java/lang/IndexOutOfBoundsException",
+                                    f"Index {start_idx}, length {len(items)}")
+                return Obj("java/util/ListIterator",
+                           {"items": list(items), "pos": start_idx})
         if cls == "java/util/StringTokenizer" and isinstance(receiver, Obj):
             tokens = receiver.fields.setdefault("tokens", None)
             if tokens is None:

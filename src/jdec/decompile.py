@@ -332,11 +332,15 @@ def _run_chunks(
     # callers that zip the two lists (the isolation buckets did exactly that)
     results: list[EN.RunResult | None] = [None] * len(inputs)
 
+    from . import proc_registry as PR
+    parent_handle = PR.current_handle()
+
     def one(i: int) -> tuple[int, EN.RunResult]:
         cp = [] if engine.needs_jar_input else classpath
-        return i, EN.run_engine(engine, engines_dir, inputs[i], out_dirs[i],
-                                variant=variant, timeout=timeout, memory=memory,
-                                extra_cp=cp)
+        with PR.bind_cancel_handle(parent_handle):
+            return i, EN.run_engine(engine, engines_dir, inputs[i], out_dirs[i],
+                                    variant=variant, timeout=timeout, memory=memory,
+                                    extra_cp=cp)
 
     with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
         futs = [pool.submit(one, i) for i in range(len(inputs))]

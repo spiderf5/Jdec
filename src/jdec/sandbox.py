@@ -330,7 +330,13 @@ def run_replay(cmd: list[str], timeout: int, *, harden: bool = True,
                                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         else:
             popen_kw.setdefault("start_new_session", True)
+    from . import proc_registry as PR
+    handle = PR.current_handle()
+    if handle is not None and handle.cancelled:
+        raise InterruptedError("replay cancelled before launch")
     proc = subprocess.Popen(cmd, **popen_kw)
+    if handle is not None:
+        handle.register(proc)
     timed_out = False
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -373,6 +379,11 @@ def run_replay(cmd: list[str], timeout: int, *, harden: bool = True,
                     stream.close()
             except Exception:
                 pass
+    finally:
+        if handle is not None:
+            handle.unregister(proc)
+    if handle is not None and handle.cancelled and not timed_out:
+        raise InterruptedError("replay cancelled")
     r = subprocess.CompletedProcess(cmd, 1 if timed_out else proc.returncode,
                                     out if out is not None else empty,
                                     err if err is not None else empty)

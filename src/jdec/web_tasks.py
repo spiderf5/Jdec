@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import config as CFG
 from . import engines as EN
+from . import proc_registry as PR
 
 
 def _parse_cp_list(raw_cp: str) -> list[str]:
@@ -66,7 +67,7 @@ class TaskManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counter = 0
-        self._active_cancel: threading.Event | None = None
+        self._active_cancel: PR.CancelHandle | None = None
         self._queue: list[dict] = []
         self._worker_running = False
         self._state: dict = {
@@ -119,7 +120,7 @@ class TaskManager:
                 return snap
 
             self._logs.clear()
-            self._active_cancel = threading.Event()
+            self._active_cancel = PR.CancelHandle()
             self._worker_running = True
             self._state = {
                 "id": tid,
@@ -167,19 +168,23 @@ class TaskManager:
                 and (task_id is None or task_id == active_id)
                 and self._active_cancel is not None
             ):
-                if not self._active_cancel.is_set():
-                    self._active_cancel.set()
+                handle = self._active_cancel
+                first = not handle.cancelled
+                if first:
                     self._state["cancel_requested"] = True
-                    self._logs.append("Cancellation requested by user (stopping at next safe boundary)...")
+                    self._logs.append("Cancellation requested by user (terminating active subprocesses)...")
                 snap = self._snapshot_locked(0)
                 snap["cancelled"] = True
                 snap["cancelled_id"] = active_id
                 snap["cancelled_scope"] = "running"
+            else:
+                handle = None
+                snap = self._snapshot_locked(0)
+                snap["cancelled"] = False
                 return snap
-
-            snap = self._snapshot_locked(0)
-            snap["cancelled"] = False
-            return snap
+        killed = handle.cancel() if handle is not None else 0
+        snap["killed_processes"] = killed
+        return snap
 
     def _run_loop(self, job: dict) -> None:
         current: dict | None = job
@@ -188,7 +193,7 @@ class TaskManager:
             with self._lock:
                 if self._queue:
                     nxt = self._queue.pop(0)
-                    cancel_ev = threading.Event()
+                    cancel_ev = PR.CancelHandle()
                     self._active_cancel = cancel_ev
                     self._logs.clear()
                     self._state = {
@@ -214,7 +219,7 @@ class TaskManager:
         kind = job["kind"]
         params = job["params"]
         on_complete = job["on_complete"]
-        cancel_ev: threading.Event = job["cancel_event"]
+        cancel_handle: PR.CancelHandle = job["cancel_event"]
         logger = CFG.get_logger()
         cap = _LineCapture(self._logs, self._lock)
         result_path: str | None = None
@@ -222,14 +227,20 @@ class TaskManager:
         err_msg: str | None = None
 
         try:
-            if cancel_ev.is_set():
+            if cancel_handle.cancelled:
                 exit_code = 130
                 with self._lock:
                     self._logs.append("Task cancelled before dispatch.")
             else:
-                with contextlib.redirect_stdout(cap), contextlib.redirect_stderr(cap):
+                with PR.bind_cancel_handle(cancel_handle), \
+                        contextlib.redirect_stdout(cap), contextlib.redirect_stderr(cap):
                     exit_code, result_path = self._dispatch(kind, params)
                     cap.flush()
+        except InterruptedError:
+            cap.flush()
+            exit_code = 130
+            with self._lock:
+                self._logs.append("Task cancelled.")
         except Exception as exc:
             cap.flush()
             logger.exception("Task %s (%s) failed", tid, kind)
@@ -239,7 +250,7 @@ class TaskManager:
                 self._logs.append(f"ERROR: {err_msg}")
 
         finished = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if cancel_ev.is_set() and not err_msg:
+        if cancel_handle.cancelled and not err_msg:
             final_status = "cancelled"
             if exit_code == 0:
                 exit_code = 130

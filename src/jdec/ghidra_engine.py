@@ -354,13 +354,20 @@ def decompile_library(
         print(f"  running Ghidra Headless on {lib_path.name} ...")
 
     try:
-        r = subprocess.run(
+        from . import proc_registry as PR
+        r = PR.run_managed(
             cmd,
-            capture_output=True,
             text=True,
             errors="replace",
             timeout=timeout,
         )
+    except InterruptedError:
+        return {
+            "ok": False,
+            "error": "Ghidra analysis cancelled",
+            "decompiled": [],
+            "bad_mapping_lines": 0,
+        }
     except subprocess.TimeoutExpired:
         return {
             "ok": False,

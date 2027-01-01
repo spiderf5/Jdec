@@ -45,17 +45,77 @@ MAX_ROUNDS = 4096
 
 _ICONST = {0x02: -1, 0x03: 0, 0x04: 1, 0x05: 2, 0x06: 3, 0x07: 4, 0x08: 5}
 
+def _s32(v: int) -> int:
+    v &= 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _s64(v: int) -> int:
+    v &= 0xFFFFFFFFFFFFFFFF
+    return v - 0x10000000000000000 if v >= 0x8000000000000000 else v
+
+
+def _jdiv(a: int, b: int, bits: int) -> int | None:
+    if b == 0:
+        return None
+    if a == -(1 << (bits - 1)) and b == -1:
+        return a
+    q = abs(a) // abs(b)
+    return -q if (a < 0) ^ (b < 0) else q
+
+
+def _jrem(a: int, b: int, bits: int) -> int | None:
+    if b == 0:
+        return None
+    if a == -(1 << (bits - 1)) and b == -1:
+        return 0
+    r = abs(a) % abs(b)
+    return -r if a < 0 else r
+
+
 _INT_BIN = {
-    0x60: lambda a, b: a + b,                       # iadd
-    0x64: lambda a, b: a - b,                       # isub
-    0x68: lambda a, b: a * b,                       # imul
-    0x7E: lambda a, b: a & b,                       # iand
-    0x80: lambda a, b: a | b,                       # ior
-    0x82: lambda a, b: a ^ b,                       # ixor
-    0x78: lambda a, b: a << (b & 0x1F),             # ishl
-    0x7A: lambda a, b: a >> (b & 0x1F),             # ishr
-    0x7C: lambda a, b: (a & 0xFFFFFFFF) >> (b & 0x1F),  # iushr
+    0x60: lambda a, b: _s32(a + b),                       # iadd
+    0x64: lambda a, b: _s32(a - b),                       # isub
+    0x68: lambda a, b: _s32(a * b),                       # imul
+    0x6C: lambda a, b: _jdiv(_s32(a), _s32(b), 32),       # idiv
+    0x70: lambda a, b: _jrem(_s32(a), _s32(b), 32),       # irem
+    0x7E: lambda a, b: _s32(a & b),                       # iand
+    0x80: lambda a, b: _s32(a | b),                       # ior
+    0x82: lambda a, b: _s32(a ^ b),                       # ixor
+    0x78: lambda a, b: _s32(a << (b & 0x1F)),             # ishl
+    0x7A: lambda a, b: _s32(_s32(a) >> (b & 0x1F)),       # ishr
+    0x7C: lambda a, b: _s32((a & 0xFFFFFFFF) >> (b & 0x1F)),  # iushr
 }
+
+_LONG_BIN = {
+    0x61: lambda a, b: _s64(a + b),                       # ladd
+    0x65: lambda a, b: _s64(a - b),                       # lsub
+    0x69: lambda a, b: _s64(a * b),                       # lmul
+    0x6D: lambda a, b: _jdiv(_s64(a), _s64(b), 64),       # ldiv
+    0x71: lambda a, b: _jrem(_s64(a), _s64(b), 64),       # lrem
+    0x7F: lambda a, b: _s64(a & b),                       # land
+    0x81: lambda a, b: _s64(a | b),                       # lor
+    0x83: lambda a, b: _s64(a ^ b),                       # lxor
+}
+
+_LONG_SHIFT = {
+    0x79: lambda a, s: _s64(a << (s & 0x3F)),             # lshl
+    0x7B: lambda a, s: _s64(_s64(a) >> (s & 0x3F)),       # lshr
+    0x7D: lambda a, s: _s64((a & 0xFFFFFFFFFFFFFFFF) >> (s & 0x3F)),  # lushr
+}
+
+_INT_ID_OPS = {
+    0x60: (0,), 0x64: (0,), 0x80: (0,), 0x82: (0,),
+    0x78: (0,), 0x7A: (0,), 0x7C: (0,),
+    0x7E: (-1,), 0x68: (1,), 0x6C: (1,),
+}
+
+_LONG_ID_OPS = {
+    0x61: (0,), 0x65: (0,), 0x81: (0,), 0x83: (0,),
+    0x69: (1,), 0x6D: (1,),
+}
+
+_LONG_SHIFT_ID_OPS = {0x79, 0x7B, 0x7D}
 
 def _signed_byte(v: int) -> int:
     v &= 0xFF
@@ -126,8 +186,53 @@ def _iload(insn):
     return local_index(insn, 0x1A, 0x1D, 0x15)
 
 
+def _lload(insn):
+    return local_index(insn, 0x1E, 0x21, 0x16)
+
+
 def _aload(insn):
     return local_index(insn, 0x2A, 0x2D, 0x19)
+
+
+def long_const(insn, cf=None) -> int | None:
+    """The long an instruction pushes, or None."""
+    if insn.op == 0x09:
+        return 0
+    if insn.op == 0x0A:
+        return 1
+    if cf is not None and insn.op == 0x14 and insn.arg is not None:
+        idx = insn.arg
+        if 0 < idx < len(cf.cp):
+            entry = cf.cp[idx]
+            if entry and entry[0] == CF.C_LONG:
+                raw = entry[1][0] if isinstance(entry[1], (list, tuple)) else entry[1]
+                if isinstance(raw, bytes) and len(raw) == 8:
+                    return int.from_bytes(raw, "big", signed=True)
+    return None
+
+
+def _find_cp_long(cf, value: int) -> int | None:
+    if cf is None:
+        return None
+    raw = _s64(value).to_bytes(8, "big", signed=True)
+    for idx, entry in enumerate(cf.cp):
+        if entry and entry[0] == CF.C_LONG:
+            eraw = entry[1][0] if isinstance(entry[1], (list, tuple)) else entry[1]
+            if isinstance(eraw, bytes) and eraw == raw:
+                return idx
+    return None
+
+
+def _long_const_insn(pc: int, value: int, cf=None):
+    v = _s64(value)
+    if v == 0:
+        return BC.Insn(pc=pc, op=0x09, length=1)
+    if v == 1:
+        return BC.Insn(pc=pc, op=0x0A, length=1)
+    idx = _find_cp_long(cf, v)
+    if idx is not None and idx <= 0xFFFF:
+        return BC.Insn(pc=pc, op=0x14, arg=idx, length=3)
+    return None
 
 
 def _const_insn(pc: int, value: int):
@@ -186,7 +291,7 @@ def _iter_rounds(prog, apply):
 
 
 def fold_constants(prog, cf=None) -> int:
-    """Fold constant int binary and unary/narrowing arithmetic ops."""
+    """Fold constant int/long binary, unary, narrowing, shift, and lcmp ops."""
     def one(p) -> bool:
         insns = p.insns
         for i in range(len(insns) - 1):
@@ -195,31 +300,173 @@ def fold_constants(prog, cf=None) -> int:
             if u_calc is not None:
                 v = int_const(a, cf)
                 if v is not None:
-                    raw = u_calc(v) & 0xFFFFFFFF
-                    value = raw if raw < 0x80000000 else raw - 0x100000000
+                    value = _s32(u_calc(v))
                     if -32768 <= value <= 32767:
                         folded = _const_insn(op.pc, value)
                         p.note("fold", left=v, op=op.op, result=value)
                         if not _refused(p.remove, {a.pc}):
                             p.replace(op.pc, [folded])
                             return True
+            if op.op == 0x85:  # i2l
+                v = int_const(a, cf)
+                if v is not None:
+                    folded = _long_const_insn(op.pc, v, cf)
+                    if folded is not None:
+                        p.note("fold_long", left=v, op=op.op, result=_s64(v))
+                        if not _refused(p.remove, {a.pc}):
+                            p.replace(op.pc, [folded])
+                            return True
+            if op.op == 0x88:  # l2i
+                lv = long_const(a, cf)
+                if lv is not None:
+                    value = _s32(lv)
+                    if -32768 <= value <= 32767:
+                        folded = _const_insn(op.pc, value)
+                        p.note("fold_long", left=lv, op=op.op, result=value)
+                        if not _refused(p.remove, {a.pc}):
+                            p.replace(op.pc, [folded])
+                            return True
+            if op.op == 0x75:  # lneg
+                lv = long_const(a, cf)
+                if lv is not None:
+                    res = _s64(-lv)
+                    folded = _long_const_insn(op.pc, res, cf)
+                    if folded is not None:
+                        p.note("fold_long", left=lv, op=op.op, result=res)
+                        if not _refused(p.remove, {a.pc}):
+                            p.replace(op.pc, [folded])
+                            return True
         for i in range(len(insns) - 2):
             a, b, op = insns[i], insns[i + 1], insns[i + 2]
             calc = _INT_BIN.get(op.op)
-            if calc is None:
+            if calc is not None:
+                v1, v2 = int_const(a, cf), int_const(b, cf)
+                if v1 is not None and v2 is not None:
+                    value = calc(v1, v2)
+                    if value is not None and -32768 <= value <= 32767:
+                        folded = _const_insn(op.pc, value)
+                        p.note("fold", left=v1, right=v2, op=op.op, result=value)
+                        if not _refused(p.remove, {a.pc, b.pc}):
+                            p.replace(op.pc, [folded])
+                            return True
                 continue
-            v1, v2 = int_const(a, cf), int_const(b, cf)
-            if v1 is None or v2 is None:
+            lcalc = _LONG_BIN.get(op.op)
+            if lcalc is not None:
+                lv1, lv2 = long_const(a, cf), long_const(b, cf)
+                if lv1 is not None and lv2 is not None:
+                    res = lcalc(lv1, lv2)
+                    if res is not None:
+                        folded = _long_const_insn(op.pc, res, cf)
+                        if folded is not None:
+                            p.note("fold_long", left=lv1, right=lv2, op=op.op, result=res)
+                            if not _refused(p.remove, {a.pc, b.pc}):
+                                p.replace(op.pc, [folded])
+                                return True
                 continue
-            raw = calc(v1, v2) & 0xFFFFFFFF
-            value = raw if raw < 0x80000000 else raw - 0x100000000
-            if not -32768 <= value <= 32767:
+            scalc = _LONG_SHIFT.get(op.op)
+            if scalc is not None:
+                lv1, sh = long_const(a, cf), int_const(b, cf)
+                if lv1 is not None and sh is not None:
+                    res = scalc(lv1, sh)
+                    folded = _long_const_insn(op.pc, res, cf)
+                    if folded is not None:
+                        p.note("fold_long", left=lv1, right=sh, op=op.op, result=res)
+                        if not _refused(p.remove, {a.pc, b.pc}):
+                            p.replace(op.pc, [folded])
+                            return True
                 continue
-            folded = _const_insn(op.pc, value)
-            p.note("fold", left=v1, right=v2, op=op.op, result=value)
-            if _refused(p.remove, {a.pc, b.pc}):
+            if op.op == 0x94:  # lcmp
+                lv1, lv2 = long_const(a, cf), long_const(b, cf)
+                if lv1 is not None and lv2 is not None:
+                    res = (lv1 > lv2) - (lv1 < lv2)
+                    folded = _const_insn(op.pc, res)
+                    p.note("fold_long", left=lv1, right=lv2, op=op.op, result=res)
+                    if not _refused(p.remove, {a.pc, b.pc}):
+                        p.replace(op.pc, [folded])
+                        return True
+        return False
+    return _iter_rounds(prog, one)
+
+
+def simplify_algebraic(prog, cf=None) -> int:
+    """Eliminate algebraic identities, double negations, and self-canceling local ops."""
+    def one(p) -> bool:
+        insns = p.insns
+        n = len(insns)
+        # Double negation: [ineg][ineg] or [lneg][lneg]
+        for i in range(n - 1):
+            a, b = insns[i], insns[i + 1]
+            if a.op == b.op and a.op in (0x74, 0x75):
+                p.note("algebraic", rule="double_neg", op=a.op)
+                if not _refused(p.remove, {a.pc, b.pc}):
+                    return True
+        # Trailing neutral-element identities: [const id][op] -> (nothing)
+        for i in range(n - 1):
+            c, op = insns[i], insns[i + 1]
+            if op.op in _INT_ID_OPS:
+                cv = int_const(c, cf)
+                if cv is not None and cv in _INT_ID_OPS[op.op]:
+                    p.note("algebraic", rule="identity_int", op=op.op, value=cv)
+                    if not _refused(p.remove, {c.pc, op.pc}):
+                        return True
+            elif op.op in _LONG_ID_OPS:
+                lv = long_const(c, cf)
+                if lv is not None and lv in _LONG_ID_OPS[op.op]:
+                    p.note("algebraic", rule="identity_long", op=op.op, value=lv)
+                    if not _refused(p.remove, {c.pc, op.pc}):
+                        return True
+            elif op.op in _LONG_SHIFT_ID_OPS:
+                cv = int_const(c, cf)
+                if cv == 0:
+                    p.note("algebraic", rule="identity_lshift", op=op.op, value=0)
+                    if not _refused(p.remove, {c.pc, op.pc}):
+                        return True
+        # Same-local self-canceling ops: [xload x][xload x][op]
+        for i in range(n - 2):
+            a, b, op = insns[i], insns[i + 1], insns[i + 2]
+            xi, xj = _iload(a), _iload(b)
+            if xi is not None and xi == xj:
+                if op.op in (0x82, 0x64):  # ixor / isub -> 0
+                    p.note("algebraic", rule="self_zero_int", slot=xi, op=op.op)
+                    if not _refused(p.remove, {a.pc, b.pc}):
+                        p.replace(op.pc, [_const_insn(op.pc, 0)])
+                        return True
+                if op.op in (0x7E, 0x80):  # iand / ior -> keep first load
+                    p.note("algebraic", rule="self_idem_int", slot=xi, op=op.op)
+                    if not _refused(p.remove, {b.pc, op.pc}):
+                        return True
+            li, lj = _lload(a), _lload(b)
+            if li is not None and li == lj:
+                if op.op in (0x83, 0x65):  # lxor / lsub -> 0L
+                    p.note("algebraic", rule="self_zero_long", slot=li, op=op.op)
+                    if not _refused(p.remove, {a.pc, b.pc}):
+                        p.replace(op.pc, [BC.Insn(pc=op.pc, op=0x09, length=1)])
+                        return True
+                if op.op in (0x7F, 0x81):  # land / lor -> keep first load
+                    p.note("algebraic", rule="self_idem_long", slot=li, op=op.op)
+                    if not _refused(p.remove, {b.pc, op.pc}):
+                        return True
+        return False
+    return _iter_rounds(prog, one)
+
+
+def fold_constant_switches(prog, cf=None) -> int:
+    """Turn ``[const v][tableswitch/lookupswitch]`` into an unconditional goto."""
+    def one(p) -> bool:
+        insns = p.insns
+        for i in range(len(insns) - 1):
+            c, sw = insns[i], insns[i + 1]
+            if sw.op not in (0xAA, 0xAB) or not sw.targets:
                 continue
-            p.replace(op.pc, [folded])
+            v = int_const(c, cf)
+            if v is None:
+                continue
+            cases = _case_map(sw)
+            target = cases.get(v, sw.targets[0])
+            p.note("switch_fold", value=v, target=target)
+            if _refused(p.remove, {c.pc}):
+                continue
+            p.replace(sw.pc, [_goto(sw.pc, target)])
             return True
         return False
     return _iter_rounds(prog, one)
@@ -521,12 +768,19 @@ def drop_dead_code(prog, code_len: int = 0, handlers=None) -> int:
     for h in prog.handlers:
         if h.handler_pc not in pcs:
             continue
-        # any live instruction inside [start, end) keeps the handler alive
+        # any live instruction inside [start, end) keeps the handler alive;
+        # advance start_pc past unreachable prefix instructions (e.g. a dead
+        # goto trapped at start_pc triggers HotSpot VerifyError: Expecting a
+        # stack map frame even though the verifier cannot fall into it).
         lo = bisect.bisect_left(pcs, h.start_pc)
         hi = bisect.bisect_left(pcs, h.end_pc)
-        if any(pcs[k] in live for k in range(lo, hi)):
-            kept.append(h)
-    if len(kept) != len(prog.handlers):
+        first_live = next((pcs[k] for k in range(lo, hi) if pcs[k] in live), None)
+        if first_live is not None:
+            if first_live != h.start_pc:
+                kept.append(BC.Handler(first_live, h.end_pc, h.handler_pc, h.catch_type))
+            else:
+                kept.append(h)
+    if kept != prog.handlers:
         prog.set_handlers(kept, kind="dead_handlers", live=sorted(live))
         live = reachable_pcs(prog.insns, kept)
 
@@ -555,8 +809,9 @@ def drop_dead_code(prog, code_len: int = 0, handlers=None) -> int:
 
 def optimize(prog, cf=None) -> dict:
     """Run the whole pipeline. Returns per-pass rewrite counts."""
-    counts = {"unflattened": 0, "switch": 0, "folded": 0, "predicates": 0,
-              "gotos": 0, "threaded": 0, "dead": 0}
+    counts = {"unflattened": 0, "switch": 0, "folded": 0, "algebraic": 0,
+              "predicates": 0, "switch_folded": 0, "gotos": 0,
+              "threaded": 0, "dead": 0}
     for _ in range(8):                    # passes feed each other
         before = sum(counts.values())
         start = len(prog.journal)
@@ -564,7 +819,9 @@ def optimize(prog, cf=None) -> dict:
         for edit in prog.journal[start:]:
             counts["switch" if edit.kind == "switch" else "unflattened"] += 1
         counts["folded"] += fold_constants(prog, cf)
+        counts["algebraic"] += simplify_algebraic(prog, cf)
         counts["predicates"] += prune_predicates(prog, cf)
+        counts["switch_folded"] += fold_constant_switches(prog, cf)
         counts["gotos"] += drop_redundant_goto(prog)
         counts["threaded"] += thread_jumps(prog)
         counts["dead"] += drop_dead_code(prog)

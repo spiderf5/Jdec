@@ -156,14 +156,24 @@ def remap_debug(cf, member, pc_map: dict, old_len: int, new_len: int) -> None:
         n = struct.unpack_from(">H", payload, 0)[0]
         if len(payload) < 2 + 10 * n:
             return payload
-        out = bytearray(struct.pack(">H", n))
+        kept: list[tuple[int, int, int, int, int]] = []
+        seen: set[tuple[int, int, int, int, int]] = set()
         for i in range(n):
             start, length, name, desc, index = struct.unpack_from(
                 ">HHHHH", payload, 2 + 10 * i)
             new_start = floor(start)
             end = new_len if start + length >= old_len else floor(start + length)
-            out += struct.pack(">HHHHH", new_start, max(0, end - new_start),
-                               name, desc, index)
+            new_length = max(0, end - new_start)
+            if new_length == 0:
+                continue
+            key = (new_start, new_length, name, desc, index)
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append(key)
+        out = bytearray(struct.pack(">H", len(kept)))
+        for entry in kept:
+            out += struct.pack(">HHHHH", *entry)
         return bytes(out)
 
     fixers = {"LineNumberTable": fix_line_numbers,

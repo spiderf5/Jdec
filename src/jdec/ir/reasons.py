@@ -31,13 +31,68 @@ OP_TABLESWITCH = 0xAA
 OP_LOOKUPSWITCH = 0xAB
 
 _ICONST = {0x02: -1, 0x03: 0, 0x04: 1, 0x05: 2, 0x06: 3, 0x07: 4, 0x08: 5}
+def _s32(v: int) -> int:
+    v &= 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _s64(v: int) -> int:
+    v &= 0xFFFFFFFFFFFFFFFF
+    return v - 0x10000000000000000 if v >= 0x8000000000000000 else v
+
+
+def _jdiv(a: int, b: int, bits: int) -> int | None:
+    if b == 0:
+        return None
+    if a == -(1 << (bits - 1)) and b == -1:
+        return a
+    q = abs(a) // abs(b)
+    return -q if (a < 0) ^ (b < 0) else q
+
+
+def _jrem(a: int, b: int, bits: int) -> int | None:
+    if b == 0:
+        return None
+    if a == -(1 << (bits - 1)) and b == -1:
+        return 0
+    r = abs(a) % abs(b)
+    return -r if a < 0 else r
+
+
 _INT_BIN = {
-    0x60: lambda a, b: a + b, 0x64: lambda a, b: a - b,
-    0x68: lambda a, b: a * b, 0x7E: lambda a, b: a & b,
-    0x80: lambda a, b: a | b, 0x82: lambda a, b: a ^ b,
-    0x78: lambda a, b: a << (b & 0x1F), 0x7A: lambda a, b: a >> (b & 0x1F),
-    0x7C: lambda a, b: (a & 0xFFFFFFFF) >> (b & 0x1F),
+    0x60: lambda a, b: _s32(a + b), 0x64: lambda a, b: _s32(a - b),
+    0x68: lambda a, b: _s32(a * b),
+    0x6C: lambda a, b: _jdiv(_s32(a), _s32(b), 32),
+    0x70: lambda a, b: _jrem(_s32(a), _s32(b), 32),
+    0x7E: lambda a, b: _s32(a & b),
+    0x80: lambda a, b: _s32(a | b), 0x82: lambda a, b: _s32(a ^ b),
+    0x78: lambda a, b: _s32(a << (b & 0x1F)),
+    0x7A: lambda a, b: _s32(_s32(a) >> (b & 0x1F)),
+    0x7C: lambda a, b: _s32((a & 0xFFFFFFFF) >> (b & 0x1F)),
 }
+_LONG_BIN = {
+    0x61: lambda a, b: _s64(a + b), 0x65: lambda a, b: _s64(a - b),
+    0x69: lambda a, b: _s64(a * b),
+    0x6D: lambda a, b: _jdiv(_s64(a), _s64(b), 64),
+    0x71: lambda a, b: _jrem(_s64(a), _s64(b), 64),
+    0x7F: lambda a, b: _s64(a & b),
+    0x81: lambda a, b: _s64(a | b), 0x83: lambda a, b: _s64(a ^ b),
+}
+_LONG_SHIFT = {
+    0x79: lambda a, s: _s64(a << (s & 0x3F)),
+    0x7B: lambda a, s: _s64(_s64(a) >> (s & 0x3F)),
+    0x7D: lambda a, s: _s64((a & 0xFFFFFFFFFFFFFFFF) >> (s & 0x3F)),
+}
+_INT_ID_OPS = {
+    0x60: (0,), 0x64: (0,), 0x80: (0,), 0x82: (0,),
+    0x78: (0,), 0x7A: (0,), 0x7C: (0,),
+    0x7E: (-1,), 0x68: (1,), 0x6C: (1,),
+}
+_LONG_ID_OPS = {
+    0x61: (0,), 0x65: (0,), 0x81: (0,), 0x83: (0,),
+    0x69: (1,), 0x6D: (1,),
+}
+_LONG_SHIFT_ID_OPS = {0x79, 0x7B, 0x7D}
 _INT_UNARY = {
     0x74: lambda v: -v,
     0x91: lambda v: ((v & 0xFF) - 0x100 if (v & 0xFF) > 0x7F else (v & 0xFF)),
@@ -101,6 +156,22 @@ def _const_value(cf, snap: ASM.InsnSnap):
             if entry and entry[0] == CF.C_INTEGER:
                 raw = entry[1][0] if isinstance(entry[1], (list, tuple)) else entry[1]
                 if isinstance(raw, bytes) and len(raw) == 4:
+                    return int.from_bytes(raw, "big", signed=True)
+    return None
+
+
+def _long_const_value(cf, snap: ASM.InsnSnap):
+    if snap.op == 0x09:
+        return 0
+    if snap.op == 0x0A:
+        return 1
+    if cf is not None and snap.op == 0x14 and snap.arg is not None:
+        idx = snap.arg
+        if 0 < idx < len(cf.cp):
+            entry = cf.cp[idx]
+            if entry and entry[0] == CF.C_LONG:
+                raw = entry[1][0] if isinstance(entry[1], (list, tuple)) else entry[1]
+                if isinstance(raw, bytes) and len(raw) == 8:
                     return int.from_bytes(raw, "big", signed=True)
     return None
 
@@ -288,8 +359,11 @@ def _check_fold(kind, group, start, end, sh, eh, cf, bad, gi):
         if v1 is None or v2 is None or calc is None:
             bad(kind, "folded window is not two int constants and a binop", gi)
             return
-        raw = calc(v1, v2) & 0xFFFFFFFF
-        value = raw if raw < 0x80000000 else raw - 0x100000000
+        res = calc(v1, v2)
+        if res is None:
+            bad(kind, "division or remainder by zero cannot be folded", gi)
+            return
+        value = _s32(res)
     else:
         bad(kind, "fold must touch two or three instructions", gi)
         return
@@ -298,6 +372,176 @@ def _check_fold(kind, group, start, end, sh, eh, cf, bad, gi):
     produced = end_by_pc_safe(end, op.pc)
     if produced is None or _const_value(cf, produced) != value:
         bad(kind, "replacement is not the folded constant", gi)
+
+
+def _check_fold_long(kind, group, start, end, sh, eh, cf, bad, gi):
+    before = [s for e in group for s in e.before]
+    ev = group[0].evidence
+    expect_int = False
+    if len(before) == 2:
+        a, op = before
+        if op.op == 0x85:  # i2l
+            v = _const_value(cf, a)
+            if v is None:
+                bad(kind, "i2l operand is not an int constant", gi)
+                return
+            value = _s64(v)
+        elif op.op == 0x88:  # l2i
+            lv = _long_const_value(cf, a)
+            if lv is None:
+                bad(kind, "l2i operand is not a long constant", gi)
+                return
+            value = _s32(lv)
+            expect_int = True
+        elif op.op == 0x75:  # lneg
+            lv = _long_const_value(cf, a)
+            if lv is None:
+                bad(kind, "lneg operand is not a long constant", gi)
+                return
+            value = _s64(-lv)
+        else:
+            bad(kind, f"unexpected unary long fold op {op.op:#x}", gi)
+            return
+    elif len(before) == 3:
+        a, b, op = before
+        if op.op in _LONG_BIN:
+            lv1, lv2 = _long_const_value(cf, a), _long_const_value(cf, b)
+            if lv1 is None or lv2 is None:
+                bad(kind, "long binop operands are not long constants", gi)
+                return
+            value = _LONG_BIN[op.op](lv1, lv2)
+            if value is None:
+                bad(kind, "long division or remainder by zero cannot be folded", gi)
+                return
+        elif op.op in _LONG_SHIFT:
+            lv1, sh_v = _long_const_value(cf, a), _const_value(cf, b)
+            if lv1 is None or sh_v is None:
+                bad(kind, "long shift operands are not (long, int) constants", gi)
+                return
+            value = _LONG_SHIFT[op.op](lv1, sh_v)
+        elif op.op == 0x94:  # lcmp
+            lv1, lv2 = _long_const_value(cf, a), _long_const_value(cf, b)
+            if lv1 is None or lv2 is None:
+                bad(kind, "lcmp operands are not long constants", gi)
+                return
+            value = (lv1 > lv2) - (lv1 < lv2)
+            expect_int = True
+        else:
+            bad(kind, f"unexpected binary long fold op {op.op:#x}", gi)
+            return
+    else:
+        bad(kind, "fold_long must touch two or three instructions", gi)
+        return
+    if value != ev.get("result"):
+        bad(kind, "recorded long fold result mismatches JVM semantics", gi)
+    produced = end_by_pc_safe(end, op.pc)
+    actual = _const_value(cf, produced) if (produced is not None and expect_int) else (
+        _long_const_value(cf, produced) if produced is not None else None
+    )
+    if produced is None or actual != value:
+        bad(kind, "replacement is not the folded long/int constant", gi)
+
+
+def _check_algebraic(kind, group, start, end, sh, eh, cf, bad, gi):
+    before = [s for e in group for s in e.before]
+    ev = group[0].evidence
+    rule = ev.get("rule")
+    if rule == "double_neg":
+        if len(before) != 2 or before[0].op != before[1].op or before[0].op not in (0x74, 0x75):
+            bad(kind, "double_neg must remove two identical neg ops", gi)
+    elif rule == "identity_int":
+        if len(before) != 2 or before[1].op not in _INT_ID_OPS \
+                or _const_value(cf, before[0]) not in _INT_ID_OPS[before[1].op]:
+            bad(kind, "invalid int identity elimination", gi)
+    elif rule == "identity_long":
+        if len(before) != 2 or before[1].op not in _LONG_ID_OPS \
+                or _long_const_value(cf, before[0]) not in _LONG_ID_OPS[before[1].op]:
+            bad(kind, "invalid long identity elimination", gi)
+    elif rule == "identity_lshift":
+        if len(before) != 2 or before[1].op not in _LONG_SHIFT_ID_OPS \
+                or _const_value(cf, before[0]) != 0:
+            bad(kind, "invalid long shift-by-zero elimination", gi)
+    elif rule in ("self_zero_int", "self_idem_int"):
+        if rule == "self_zero_int":
+            if len(before) != 3:
+                bad(kind, f"{rule} requires three instructions", gi)
+                return
+            a, b, op = before
+        else:
+            if len(before) != 2:
+                bad(kind, f"{rule} requires two removed instructions", gi)
+                return
+            b, op = before
+            idx_b = next((i for i, s in enumerate(start) if s.pc == b.pc), None)
+            if idx_b is None or idx_b == 0:
+                bad(kind, f"{rule} missing preceding load", gi)
+                return
+            a = start[idx_b - 1]
+        is_iload = a.op in (0x15, 0x1A, 0x1B, 0x1C, 0x1D) and \
+            b.op in (0x15, 0x1A, 0x1B, 0x1C, 0x1D)
+        if not is_iload or _load_slot(a) != _load_slot(b):
+            bad(kind, f"{rule} loads different int slots", gi)
+            return
+        if rule == "self_zero_int":
+            if op.op not in (0x82, 0x64):
+                bad(kind, "self_zero_int op must be ixor or isub", gi)
+            produced = end_by_pc_safe(end, op.pc)
+            if produced is None or _const_value(cf, produced) != 0:
+                bad(kind, "self_zero_int replacement is not 0", gi)
+        elif op.op not in (0x7E, 0x80):
+            bad(kind, "self_idem_int op must be iand or ior", gi)
+    elif rule in ("self_zero_long", "self_idem_long"):
+        if rule == "self_zero_long":
+            if len(before) != 3:
+                bad(kind, f"{rule} requires three instructions", gi)
+                return
+            a, b, op = before
+        else:
+            if len(before) != 2:
+                bad(kind, f"{rule} requires two removed instructions", gi)
+                return
+            b, op = before
+            idx_b = next((i for i, s in enumerate(start) if s.pc == b.pc), None)
+            if idx_b is None or idx_b == 0:
+                bad(kind, f"{rule} missing preceding load", gi)
+                return
+            a = start[idx_b - 1]
+        is_lload = a.op in (0x16, 0x1E, 0x1F, 0x20, 0x21) and \
+            b.op in (0x16, 0x1E, 0x1F, 0x20, 0x21)
+        if not is_lload or _load_slot(a) != _load_slot(b):
+            bad(kind, f"{rule} loads different long slots", gi)
+            return
+        if rule == "self_zero_long":
+            if op.op not in (0x83, 0x65):
+                bad(kind, "self_zero_long op must be lxor or lsub", gi)
+            produced = end_by_pc_safe(end, op.pc)
+            if produced is None or _long_const_value(cf, produced) != 0:
+                bad(kind, "self_zero_long replacement is not 0L", gi)
+        elif op.op not in (0x7F, 0x81):
+            bad(kind, "self_idem_long op must be land or lor", gi)
+    else:
+        bad(kind, f"unknown algebraic rule {rule!r}", gi)
+
+
+def _check_switch_fold(kind, group, start, end, sh, eh, cf, bad, gi):
+    before = [s for e in group for s in e.before]
+    ev = group[0].evidence
+    if len(before) != 2 or before[1].op not in (OP_TABLESWITCH, OP_LOOKUPSWITCH):
+        bad(kind, "switch_fold must touch a constant and a switch", gi)
+        return
+    v = _const_value(cf, before[0])
+    if v is None or v != ev.get("value"):
+        bad(kind, "switch_fold constant does not match evidence", gi)
+        return
+    cases = _case_map(before[1])
+    expected_target = cases.get(v, before[1].targets[0] if before[1].targets else None)
+    if expected_target != ev.get("target"):
+        bad(kind, "switch_fold target contradicts the switch table", gi)
+        return
+    produced = end_by_pc_safe(end, before[1].pc)
+    if produced is None or produced.op not in (OP_GOTO, OP_GOTO_W) \
+            or produced.pc + (produced.arg or 0) != expected_target:
+        bad(kind, "switch_fold replacement does not jump to expected case", gi)
 
 
 def end_by_pc_safe(end, pc):
@@ -429,13 +673,18 @@ def _check_dead(kind, group, start, end, sh, eh, cf, bad, gi):
 
 def _check_dead_handlers(kind, group, start, end, sh, eh, cf, bad, gi):
     live = set(group[0].evidence.get("live") or [])
-    removed = []
+    expected = []
+    pcs = sorted(s.pc for s in start)
     for h in sh:
-        pcs = sorted(s.pc for s in start if h.start_pc <= s.pc < h.end_pc)
-        if not any(pcs[k] in live for k in range(len(pcs))):
-            removed.append(h)
-    if len(removed) != len(sh) - len(eh):
-        bad(kind, "handler pruning does not match the live ranges", gi)
+        if h.handler_pc not in pcs:
+            continue
+        in_range = [pc for pc in pcs if h.start_pc <= pc < h.end_pc]
+        first_live = next((pc for pc in in_range if pc in live), None)
+        if first_live is not None:
+            expected.append((first_live, h.end_pc, h.handler_pc, h.catch_type))
+    actual = [(h.start_pc, h.end_pc, h.handler_pc, h.catch_type) for h in eh]
+    if actual != expected:
+        bad(kind, "handler pruning/trimming does not match the live ranges", gi)
 
 
 def _check_unflatten(kind, group, start, end, sh, eh, cf, bad, gi):
@@ -502,6 +751,9 @@ def _check_unflatten(kind, group, start, end, sh, eh, cf, bad, gi):
 
 _CHECKS = {
     "fold": _check_fold,
+    "fold_long": _check_fold_long,
+    "algebraic": _check_algebraic,
+    "switch_fold": _check_switch_fold,
     "predicate": _check_predicate,
     "goto": _check_goto,
     "thread": _check_thread,

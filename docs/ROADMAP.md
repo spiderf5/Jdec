@@ -607,3 +607,18 @@ release 覆盖全部类、owner 集合与工具直方图比对、有 `SwitchBoot
    中「仍开放」的这两条同步标记为已处理。
 
 本补记不产生阶段判定；状态列是否变动仍需另行拍板。
+
+### 2027-01-01 补记（九）：本地新版 HMCL（4,035 类）压测与 IR / 解释器真缺陷修复
+
+> 按修订纪律，五阶段主线表状态列、02 的 90% 门槛与既有 HMCL-3.15.2 的 411 分母均未改动；本补记记录的是对本机 `D:/MC/HMCL/HMCL.exe`（4,035 类，含 OpenJFX 21.0.8 `--cp`）的新实测对比，不替代历史 411 分母口径。
+
+1. **新版 IR 优化与证明器**：补充 `idiv`/`irem`/`ldiv`/`lrem`（Java 向零截断，拒折除零）、`long` 算术 / 移位 / `lcmp` / `i2l` / `l2i` / `lneg`、代数恒等式 / 双重取反 / 同槽消除与常量 `tableswitch`/`lookupswitch` 折叠，并同步扩展 `ir/reasons.py` 独立回放校验。4,035 个真实类压测：`965 -> 986` 改写方法（新增 23 处代数消除），`reasons.replay()` **0 违例 / 0 异常**。
+2. **HotSpot `-Xverify:all` 16 个回滚类归零**：
+   - 14/16 类根因：`drop_dead_code` 将不可达 `goto` 困在 `ExceptionTable.start_pc`，触发 HotSpot `VerifyError: Expecting a stack map frame` → 在 `drop_dead_code` 中将 `start_pc` 前移至区间内首个可达指令，并同步更新 `reasons.py::_check_dead_handlers`。
+   - 2/16 类根因：`attrs.py::remap_debug` 在指令删减后生成重复 / 零长度 `LocalVariableTable` 条目 → 改为去重并丢弃零长度条目。
+   - 复测结果：`verify : 4033 class(es) pass -Xverify:all, 2 not judged (missing deps)`（**16 reverted → 0 reverted**，退出码 `1 → 0`）。
+3. **解释器真缺陷与模型面**：修复 `_stream` 未判 `Opaque` 导致的 `AttributeError`、`_math` 未判 `Opaque` 导致的 `TypeError`、`List.add(int, E)` 误追加索引的真缺陷，补齐 `ArrayList.{trimToSize,ensureCapacity,indexOf,lastIndexOf,listIterator}`、`ListIterator`、`Semaphore`、`Stream.{empty,of,ofNullable,concat}`、`Boolean.getBoolean`、`System.setProperty`（每 `Heap` 隔离）、`Path.toRealPath` 与 `CharSequence` 分发。
+4. **前后实测对比**（本机 `HMCL.exe` + OpenJFX 21.0.8，分母不同故分开写）：
+   - 修复前（`965` 改写，16 回滚）：`interp 627/954 = 65.7% (298 value, diff=0)`、`union 851/954 = 89.2%`、`union value 404/954 = 42.3%`；JVM 侧 4 DIFF（含静态初始化顺序与 NPE 详情消息差异）。
+   - 修复后（`986` 改写，0 回滚）：`interp 651/973 = 66.9% (311 value, diff=0)`、`union 867/973 = 89.1%`、`union value 416/973 = 42.8%`；JVM 侧 3 DIFF（仍为 `Toolkit` / `HardwareDetector` / `ExtendedCharsets` 的静态初始化缓存差异）。
+5. **桌面端硬取消**：新增 `src/jdec/proc_registry.py`，打通 `TaskManager` → `decompile.py` → `engines.py` / `sandbox.py` / `verify.py` / `ghidra_engine.py` 进程树即时终止。

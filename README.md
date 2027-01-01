@@ -61,7 +61,7 @@ python scripts/build_desktop.py --installer  # 生成 dist_desktop/Jdec/Jdec.exe
 验收链产出的是检查结论，**不是阶段判定**：04 的状态由 `docs/ROADMAP.md` 记录，
 运行器不自称门槛达成。完整验收需自备外置授权语料；`--selfcheck` 是仓库内模式。
 
-当前状态：beta（`0.3.0b3`），核心回归全绿。**断言数与用例数以
+当前状态：beta（`0.3.0b4`），核心回归全绿。**断言数与用例数以
 `python src/tests/run_tests.py` 的实际输出为准**——数字随用例增删变化，
 历次实测只记在 `docs/RESEARCH_LINE.md` 的带日期时点快照里，本页不维护。
 测试素材与回归套件仅存在于源码仓库。

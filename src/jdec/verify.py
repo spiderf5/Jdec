@@ -418,8 +418,8 @@ def verify(target: Path, *, classpath=(), timeout: int = 900,
         cmd = [exe, "-Xverify:all", "-Xshare:off", "-XX:+UseSerialGC",
                "-cp", cp, DRIVER_CLASS, str(names_file)]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  errors="replace", timeout=timeout)
+            from . import proc_registry as PR
+            proc = PR.run_managed(cmd, text=True, errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             raise TC.ToolchainError(
                 f"the verification driver timed out after {timeout}s "
